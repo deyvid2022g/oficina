@@ -1,0 +1,14 @@
+node_modules/
+.next/
+out/
+dist/
+coverage/
+.env
+.env.local
+.env.*.local
+.legoagent.pids.json
+.legoagent-state.json
+.legoagent-brief.md
+*.log
+.DS_Store
+Thumbs.db
