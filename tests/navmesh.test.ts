@@ -38,7 +38,7 @@ describe('NavMesh 3D de 1 Nivel Dividido con evasión de muebles y mamparas', ()
     expect(path[path.length - 1]!.y).toBe(0);
   });
 
-  it('bloquea la entrada a la Oficina del CEO para agentes no autorizados', () => {
+  it('bloquea la entrada a la Oficina del CEO y nunca deja al agente dentro de la mesa de Sala de Juntas A', () => {
     const path = computeOfficePath(
       'developer',
       ZONE_ANCHORS.dept_engineering,
@@ -46,6 +46,11 @@ describe('NavMesh 3D de 1 Nivel Dividido con evasión de muebles y mamparas', ()
     );
     const last = path[path.length - 1]!;
     expect(isPointInsideCeoOffice(last)).toBe(false);
+    const distFromTableCenter = Math.hypot(
+      last.x - ZONE_ANCHORS.meeting_room_a.x,
+      last.z - ZONE_ANCHORS.meeting_room_a.z,
+    );
+    expect(distFromTableCenter).toBeGreaterThanOrEqual(1.9);
   });
 
   it('permite acceso a la Oficina del CEO para el AI CEO', () => {

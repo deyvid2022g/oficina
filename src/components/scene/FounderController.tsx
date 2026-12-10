@@ -1,14 +1,26 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import { Billboard, RoundedBox, Text } from '@react-three/drei';
 import * as THREE from 'three';
 import { type AgentRole } from '@shared/index';
 import { useOfficeStore } from '@/store/office-store';
 import { isPointBlocked } from '@/lib/navmesh';
+import { dampAngle, dampValue } from '@/lib/animation-math';
+import {
+  getContactShadowTexture,
+  getMinifigFaceTexture,
+  getSharedClawGeometry,
+  getSharedTorsoGeometry,
+} from './lego-textures';
+import { MinifigHeadgear } from './LegoMinifig';
 
-const LEGO_ROUGHNESS = 0.3;
+const LEGO_ABS_ROUGHNESS = 0.22;
+
+// Module-scope scratch vectors (zero GC allocations per frame)
+const _desiredCam = new THREE.Vector3();
+const _lookTarget = new THREE.Vector3();
 
 function isTypingInFormField(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -24,8 +36,7 @@ export function FounderController() {
   const setNearbyAgentId = useOfficeStore((s) => s.setNearbyAgentId);
   const selectAgent = useOfficeStore((s) => s.selectAgent);
 
-  // Founder starts in the central lobby facing into the office (-Z)
-  const posRef = useRef(new THREE.Vector3(0, 0, 7.2));
+  const posRef = useRef(new THREE.Vector3(0, 0, 1.6));
   const velRef = useRef(new THREE.Vector3(0, 0, 0));
   const targetYawRef = useRef(Math.PI);
   const currentYawRef = useRef(Math.PI);
@@ -40,10 +51,16 @@ export function FounderController() {
   const prevModeRef = useRef(cameraMode);
 
   const rootRef = useRef<THREE.Group>(null);
+  const bodyRef = useRef<THREE.Group>(null);
   const leftArmRef = useRef<THREE.Group>(null);
   const rightArmRef = useRef<THREE.Group>(null);
   const leftLegRef = useRef<THREE.Group>(null);
   const rightLegRef = useRef<THREE.Group>(null);
+
+  const torsoGeo = useMemo(() => getSharedTorsoGeometry(), []);
+  const clawGeo = useMemo(() => getSharedClawGeometry(), []);
+  const shadowTex = useMemo(() => getContactShadowTexture(), []);
+  const faceTex = useMemo(() => getMinifigFaceTexture('#F2CD37', 'neutral'), []);
 
   // Reset isometric camera & release pointer lock when returning to 'orbit' mode
   useEffect(() => {
@@ -51,23 +68,22 @@ export function FounderController() {
       if (document.pointerLockElement) {
         document.exitPointerLock();
       }
-      camera.position.set(22, 20, 22);
-      camera.lookAt(0, 0.6, 0);
+      camera.position.set(22, 19.5, 22);
+      camera.lookAt(0, 0.4, 0);
       if (camera instanceof THREE.PerspectiveCamera) {
-        camera.fov = 36;
+        camera.fov = 35;
         camera.updateProjectionMatrix();
       }
       setNearbyAgentId(null);
     } else if (prevModeRef.current === 'orbit' && cameraMode !== 'orbit') {
       if (camera instanceof THREE.PerspectiveCamera) {
-        camera.fov = 58;
+        camera.fov = 56;
         camera.updateProjectionMatrix();
       }
     }
     prevModeRef.current = cameraMode;
   }, [camera, cameraMode, setNearbyAgentId]);
 
-  // Keyboard + Mouse Look (drag OR double-click Pointer Lock)
   useEffect(() => {
     const dom = gl.domElement;
 
@@ -154,16 +170,23 @@ export function FounderController() {
     };
   }, [gl, selectAgent]);
 
-  useFrame((_, delta) => {
+  useFrame((state, delta) => {
     const dt = Math.min(delta, 0.06);
+    const t = state.clock.elapsedTime;
     const keys = keysRef.current;
 
-    // Frame-rate independent smooth damping for mouse look
-    const lookSmooth = 1 - Math.exp(-18 * dt);
-    currentYawRef.current +=
-      (targetYawRef.current - currentYawRef.current) * lookSmooth;
-    currentPitchRef.current +=
-      (targetPitchRef.current - currentPitchRef.current) * lookSmooth;
+    currentYawRef.current = dampValue(
+      currentYawRef.current,
+      targetYawRef.current,
+      18,
+      dt,
+    );
+    currentPitchRef.current = dampValue(
+      currentPitchRef.current,
+      targetPitchRef.current,
+      18,
+      dt,
+    );
 
     let speedRatio = 0;
 
@@ -178,10 +201,8 @@ export function FounderController() {
       if (keys.has('d') || keys.has('arrowright')) strafeInput += 1;
       if (keys.has('a') || keys.has('arrowleft')) strafeInput -= 1;
 
-      // Compute camera-relative movement vector
       const sinY = Math.sin(currentYawRef.current);
       const cosY = Math.cos(currentYawRef.current);
-      // Forward = (sinY, cosY), Right = (-cosY, sinY)
       let wishX = sinY * forwardInput - cosY * strafeInput;
       let wishZ = cosY * forwardInput + sinY * strafeInput;
       const wishLen = Math.hypot(wishX, wishZ);
@@ -190,11 +211,9 @@ export function FounderController() {
         wishZ /= wishLen;
       }
 
-      // Smooth acceleration & friction
       const accel = wishLen > 0 ? 14 : 11;
-      const velBlend = 1 - Math.exp(-accel * dt);
-      velRef.current.x += (wishX * maxSpeed - velRef.current.x) * velBlend;
-      velRef.current.z += (wishZ * maxSpeed - velRef.current.z) * velBlend;
+      velRef.current.x = dampValue(velRef.current.x, wishX * maxSpeed, accel, dt);
+      velRef.current.z = dampValue(velRef.current.z, wishZ * maxSpeed, accel, dt);
 
       const stepX = velRef.current.x * dt;
       const stepZ = velRef.current.z * dt;
@@ -212,7 +231,6 @@ export function FounderController() {
           return false;
         };
 
-        // Try combined move first; if blocked, slide cleanly along X or Z independently
         if (!tryMove(posRef.current.x + stepX, posRef.current.z + stepZ)) {
           if (!tryMove(posRef.current.x + stepX, posRef.current.z)) {
             velRef.current.x *= 0.2;
@@ -222,35 +240,29 @@ export function FounderController() {
           }
         }
 
-        // Smoothly orient avatar body toward movement direction in 3rd/2nd person
         const desiredBodyYaw = Math.atan2(velRef.current.x, velRef.current.z);
-        let diff = desiredBodyYaw - bodyYawRef.current;
-        while (diff > Math.PI) diff -= Math.PI * 2;
-        while (diff < -Math.PI) diff += Math.PI * 2;
-        bodyYawRef.current += diff * (1 - Math.exp(-12 * dt));
+        bodyYawRef.current = dampAngle(bodyYawRef.current, desiredBodyYaw, 12, dt);
       } else {
-        // When idle, align body gently with look direction
-        let diff = currentYawRef.current - bodyYawRef.current;
-        while (diff > Math.PI) diff -= Math.PI * 2;
-        while (diff < -Math.PI) diff += Math.PI * 2;
-        bodyYawRef.current += diff * (1 - Math.exp(-6 * dt));
+        bodyYawRef.current = dampAngle(
+          bodyYawRef.current,
+          currentYawRef.current,
+          6,
+          dt,
+        );
       }
 
-      // Advance walk cycle for smooth head-bob & limbs
       if (speedRatio > 0.08) {
         walkCycleRef.current += dt * (8.5 + speedRatio * 3.5);
       }
 
-      // Dynamic sprint FOV feel
       if (camera instanceof THREE.PerspectiveCamera) {
-        const desiredFov = isSprinting && speedRatio > 0.5 ? 64 : 58;
+        const desiredFov = isSprinting && speedRatio > 0.5 ? 62 : 56;
         if (Math.abs(camera.fov - desiredFov) > 0.05) {
-          camera.fov += (desiredFov - camera.fov) * (1 - Math.exp(-8 * dt));
+          camera.fov = dampValue(camera.fov, desiredFov, 8, dt);
           camera.updateProjectionMatrix();
         }
       }
 
-      // Position camera smoothly with yaw + pitch
       const px = posRef.current.x;
       const py = posRef.current.y;
       const pz = posRef.current.z;
@@ -262,47 +274,42 @@ export function FounderController() {
 
       const bobY =
         speedRatio > 0.1
-          ? Math.sin(walkCycleRef.current * 2) * 0.045 * Math.min(speedRatio, 1.2)
+          ? Math.sin(walkCycleRef.current * 2) * 0.04 * Math.min(speedRatio, 1.2)
           : 0;
 
-      const desiredCam = new THREE.Vector3();
-      const lookTarget = new THREE.Vector3();
-
       if (cameraMode === 'first_person') {
-        desiredCam.set(px, py + 1.48 + bobY, pz);
-        lookTarget.set(
+        _desiredCam.set(px, py + 1.44 + bobY, pz);
+        _lookTarget.set(
           px + lookDirX * 6,
-          py + 1.48 + bobY + lookDirY * 6,
+          py + 1.44 + bobY + lookDirY * 6,
           pz + lookDirZ * 6,
         );
       } else if (cameraMode === 'second_person') {
-        const dist = 3.5;
-        desiredCam.set(
+        const dist = 3.4;
+        _desiredCam.set(
           px + sinY * dist * cosP,
-          py + 1.45 + Math.max(0.2, sinP * 2.2),
+          py + 1.48 + Math.max(0.2, sinP * 2.2),
           pz + cosY * dist * cosP,
         );
-        lookTarget.set(px, py + 1.15, pz);
+        _lookTarget.set(px, py + 1.12, pz);
       } else {
-        // third_person over-the-shoulder follow camera
-        const dist = 4.3;
-        desiredCam.set(
+        const dist = 4.2;
+        _desiredCam.set(
           px - sinY * dist * cosP,
-          py + 1.9 + Math.max(0.25, sinP * 2.6),
+          py + 1.92 + Math.max(0.25, sinP * 2.5),
           pz - cosY * dist * cosP,
         );
-        lookTarget.set(
+        _lookTarget.set(
           px + sinY * 2.4,
-          py + 1.25 - sinP * 1.1,
+          py + 1.2 - sinP * 1.1,
           pz + cosY * 2.4,
         );
       }
 
       const camSmooth = 1 - Math.exp(-14 * dt);
-      camera.position.lerp(desiredCam, camSmooth);
-      camera.lookAt(lookTarget);
+      camera.position.lerp(_desiredCam, camSmooth);
+      camera.lookAt(_lookTarget);
 
-      // Proximity detection to talk to nearest LEGO agent
       let closestId: AgentRole | null = null;
       let closestDist = 2.8;
       for (const agent of Object.values(agents)) {
@@ -321,15 +328,16 @@ export function FounderController() {
       }
     }
 
-    // Update Founder LEGO avatar transform & stride animation
     const root = rootRef.current;
-    if (root) {
+    const body = bodyRef.current;
+    if (root && body) {
       const hop =
         speedRatio > 0.1
-          ? Math.abs(Math.sin(walkCycleRef.current)) * 0.06 * Math.min(speedRatio, 1.3)
-          : 0;
-      root.position.set(posRef.current.x, posRef.current.y + hop, posRef.current.z);
-      root.rotation.y = bodyYawRef.current;
+          ? Math.abs(Math.sin(walkCycleRef.current)) * 0.055 * Math.min(speedRatio, 1.3)
+          : Math.max(0, Math.sin(t * 2.1)) * 0.008;
+      root.position.set(posRef.current.x, posRef.current.y, posRef.current.z);
+      body.position.y = hop;
+      body.rotation.y = bodyYawRef.current;
     }
 
     if (
@@ -339,18 +347,17 @@ export function FounderController() {
       rightLegRef.current
     ) {
       if (speedRatio > 0.1) {
-        const amp = Math.min(0.85, 0.55 * speedRatio);
+        const amp = Math.min(0.82, 0.54 * speedRatio);
         const swing = Math.sin(walkCycleRef.current) * amp;
-        leftArmRef.current.rotation.x = swing;
-        rightArmRef.current.rotation.x = -swing;
-        leftLegRef.current.rotation.x = -swing * 0.85;
-        rightLegRef.current.rotation.x = swing * 0.85;
+        leftArmRef.current.rotation.x = dampValue(leftArmRef.current.rotation.x, swing, 16, dt);
+        rightArmRef.current.rotation.x = dampValue(rightArmRef.current.rotation.x, -swing, 16, dt);
+        leftLegRef.current.rotation.x = dampValue(leftLegRef.current.rotation.x, -swing * 0.85, 16, dt);
+        rightLegRef.current.rotation.x = dampValue(rightLegRef.current.rotation.x, swing * 0.85, 16, dt);
       } else {
-        const settle = 1 - Math.exp(-12 * dt);
-        leftArmRef.current.rotation.x *= 1 - settle;
-        rightArmRef.current.rotation.x *= 1 - settle;
-        leftLegRef.current.rotation.x *= 1 - settle;
-        rightLegRef.current.rotation.x *= 1 - settle;
+        leftArmRef.current.rotation.x = dampValue(leftArmRef.current.rotation.x, Math.sin(t * 2.1) * 0.04, 10, dt);
+        rightArmRef.current.rotation.x = dampValue(rightArmRef.current.rotation.x, -Math.sin(t * 2.1) * 0.04, 10, dt);
+        leftLegRef.current.rotation.x = dampValue(leftLegRef.current.rotation.x, 0, 12, dt);
+        rightLegRef.current.rotation.x = dampValue(rightLegRef.current.rotation.x, 0, 12, dt);
       }
     }
   });
@@ -360,90 +367,145 @@ export function FounderController() {
 
   return (
     <group ref={rootRef} visible={showAvatar}>
-      {/* Gold Founder Ring */}
-      <mesh position={[0, 0.04, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-        <ringGeometry args={[0.42, 0.56, 24]} />
+      {/* Contact Shadow */}
+      <mesh position={[0, 0.012, 0]} rotation={[-Math.PI / 2, 0, 0]} renderOrder={1}>
+        <circleGeometry args={[0.48, 20]} />
+        <meshBasicMaterial
+          map={shadowTex ?? undefined}
+          color="#080D1A"
+          transparent
+          opacity={shadowTex ? 0.65 : 0.25}
+          depthWrite={false}
+        />
+      </mesh>
+
+      {/* Gold Founder Floor Ring */}
+      <mesh position={[0, 0.018, 0]} rotation={[-Math.PI / 2, 0, 0]} renderOrder={2}>
+        <ringGeometry args={[0.42, 0.54, 28]} />
         <meshStandardMaterial
           color="#F2CD37"
           emissive="#F59E0B"
           emissiveIntensity={1.2}
+          transparent
+          opacity={0.9}
+          depthWrite={false}
         />
       </mesh>
 
-      {/* Legs */}
-      <group ref={leftLegRef} position={[-0.14, 0.54, 0]}>
-        <mesh position={[0, -0.24, 0]} castShadow>
-          <boxGeometry args={[0.2, 0.48, 0.24]} />
-          <meshStandardMaterial color="#0F172A" roughness={LEGO_ROUGHNESS} />
+      <group ref={bodyRef}>
+        {/* Pelvis Brick */}
+        <mesh position={[0, 0.51, 0]} castShadow>
+          <boxGeometry args={[0.44, 0.11, 0.23]} />
+          <meshStandardMaterial color="#0F172A" roughness={LEGO_ABS_ROUGHNESS} />
         </mesh>
-      </group>
-      <group ref={rightLegRef} position={[0.14, 0.54, 0]}>
-        <mesh position={[0, -0.24, 0]} castShadow>
-          <boxGeometry args={[0.2, 0.48, 0.24]} />
-          <meshStandardMaterial color="#0F172A" roughness={LEGO_ROUGHNESS} />
-        </mesh>
-      </group>
 
-      {/* Executive Black Torso + Gold Tie */}
-      <mesh position={[0, 0.88, 0]} castShadow>
-        <boxGeometry args={[0.52, 0.56, 0.28]} />
-        <meshStandardMaterial color="#111827" roughness={LEGO_ROUGHNESS} />
-      </mesh>
-      <mesh position={[0, 0.88, 0.15]}>
-        <boxGeometry args={[0.1, 0.34, 0.02]} />
-        <meshStandardMaterial color="#F2CD37" roughness={LEGO_ROUGHNESS} />
-      </mesh>
+        {/* Sculpted Legs */}
+        <group ref={leftLegRef} position={[-0.125, 0.5, 0]}>
+          <mesh position={[0, -0.22, 0]} castShadow>
+            <boxGeometry args={[0.195, 0.44, 0.2]} />
+            <meshStandardMaterial color="#0F172A" roughness={LEGO_ABS_ROUGHNESS} />
+          </mesh>
+          <mesh position={[0, -0.455, 0.03]} castShadow>
+            <boxGeometry args={[0.195, 0.09, 0.26]} />
+            <meshStandardMaterial color="#0F172A" roughness={LEGO_ABS_ROUGHNESS} />
+          </mesh>
+        </group>
+        <group ref={rightLegRef} position={[0.125, 0.5, 0]}>
+          <mesh position={[0, -0.22, 0]} castShadow>
+            <boxGeometry args={[0.195, 0.44, 0.2]} />
+            <meshStandardMaterial color="#0F172A" roughness={LEGO_ABS_ROUGHNESS} />
+          </mesh>
+          <mesh position={[0, -0.455, 0.03]} castShadow>
+            <boxGeometry args={[0.195, 0.09, 0.26]} />
+            <meshStandardMaterial color="#0F172A" roughness={LEGO_ABS_ROUGHNESS} />
+          </mesh>
+        </group>
 
-      {/* Arms */}
-      <group ref={leftArmRef} position={[-0.34, 1.08, 0]}>
-        <mesh position={[0, -0.18, 0]} castShadow>
-          <boxGeometry args={[0.14, 0.42, 0.16]} />
-          <meshStandardMaterial color="#111827" roughness={LEGO_ROUGHNESS} />
-        </mesh>
-        <mesh position={[0, -0.4, 0]}>
-          <cylinderGeometry args={[0.07, 0.07, 0.1, 10]} />
-          <meshStandardMaterial color="#F2CD37" roughness={LEGO_ROUGHNESS} />
-        </mesh>
-      </group>
-      <group ref={rightArmRef} position={[0.34, 1.08, 0]}>
-        <mesh position={[0, -0.18, 0]} castShadow>
-          <boxGeometry args={[0.14, 0.42, 0.16]} />
-          <meshStandardMaterial color="#111827" roughness={LEGO_ROUGHNESS} />
-        </mesh>
-        <mesh position={[0, -0.4, 0]}>
-          <cylinderGeometry args={[0.07, 0.07, 0.1, 10]} />
-          <meshStandardMaterial color="#F2CD37" roughness={LEGO_ROUGHNESS} />
-        </mesh>
-      </group>
+        {/* Tapered Executive Torso + Crisp Shirt Collar + Gold Tie */}
+        <group position={[0, 0.55, 0]}>
+          <mesh geometry={torsoGeo} castShadow>
+            <meshStandardMaterial color="#111827" roughness={LEGO_ABS_ROUGHNESS} />
+          </mesh>
+          <mesh position={[0, 0.37, 0.132]}>
+            <boxGeometry args={[0.16, 0.07, 0.015]} />
+            <meshStandardMaterial color="#F8FAFC" roughness={0.35} />
+          </mesh>
+          <mesh position={[0, 0.21, 0.136]}>
+            <boxGeometry args={[0.075, 0.28, 0.016]} />
+            <meshStandardMaterial color="#F2CD37" roughness={0.22} metalness={0.35} />
+          </mesh>
 
-      {/* LEGO Head + Gold Crown Stud */}
-      <group position={[0, 1.38, 0]}>
-        <mesh castShadow>
-          <cylinderGeometry args={[0.22, 0.22, 0.36, 18]} />
-          <meshStandardMaterial color="#F2CD37" roughness={LEGO_ROUGHNESS} />
-        </mesh>
-        <mesh position={[0, 0.22, 0]} castShadow>
-          <cylinderGeometry args={[0.12, 0.12, 0.1, 12]} />
-          <meshStandardMaterial color="#F59E0B" roughness={0.2} metalness={0.4} />
-        </mesh>
-        <mesh position={[-0.08, 0.04, 0.21]}>
-          <sphereGeometry args={[0.028, 8, 8]} />
-          <meshStandardMaterial color="#0F172A" />
-        </mesh>
-        <mesh position={[0.08, 0.04, 0.21]}>
-          <sphereGeometry args={[0.028, 8, 8]} />
-          <meshStandardMaterial color="#0F172A" />
-        </mesh>
+          {/* Left Arm + Claw */}
+          <group ref={leftArmRef} position={[-0.275, 0.39, 0]}>
+            <mesh castShadow>
+              <sphereGeometry args={[0.072, 10, 10]} />
+              <meshStandardMaterial color="#111827" roughness={LEGO_ABS_ROUGHNESS} />
+            </mesh>
+            <mesh position={[-0.02, -0.15, 0.02]} rotation={[0.12, 0, 0.08]} castShadow>
+              <cylinderGeometry args={[0.062, 0.056, 0.3, 12]} />
+              <meshStandardMaterial color="#111827" roughness={LEGO_ABS_ROUGHNESS} />
+            </mesh>
+            <mesh
+              geometry={clawGeo}
+              position={[-0.03, -0.365, 0.06]}
+              rotation={[Math.PI / 2, 0, Math.PI * 0.78]}
+              castShadow
+            >
+              <meshStandardMaterial color="#F2CD37" roughness={LEGO_ABS_ROUGHNESS} />
+            </mesh>
+          </group>
+
+          {/* Right Arm + Claw */}
+          <group ref={rightArmRef} position={[0.275, 0.39, 0]}>
+            <mesh castShadow>
+              <sphereGeometry args={[0.072, 10, 10]} />
+              <meshStandardMaterial color="#111827" roughness={LEGO_ABS_ROUGHNESS} />
+            </mesh>
+            <mesh position={[0.02, -0.15, 0.02]} rotation={[0.12, 0, -0.08]} castShadow>
+              <cylinderGeometry args={[0.062, 0.056, 0.3, 12]} />
+              <meshStandardMaterial color="#111827" roughness={LEGO_ABS_ROUGHNESS} />
+            </mesh>
+            <mesh
+              geometry={clawGeo}
+              position={[0.03, -0.365, 0.06]}
+              rotation={[Math.PI / 2, 0, Math.PI * 0.78]}
+              castShadow
+            >
+              <meshStandardMaterial color="#F2CD37" roughness={LEGO_ABS_ROUGHNESS} />
+            </mesh>
+          </group>
+
+          {/* Neck + Head + Founder Crown */}
+          <mesh position={[0, 0.48, 0]}>
+            <cylinderGeometry args={[0.095, 0.1, 0.09, 14]} />
+            <meshStandardMaterial color="#F2CD37" roughness={LEGO_ABS_ROUGHNESS} />
+          </mesh>
+          <group position={[0, 0.68, 0]}>
+            <mesh rotation={[0, Math.PI, 0]} castShadow>
+              <cylinderGeometry args={[0.215, 0.215, 0.34, 22]} />
+              <meshStandardMaterial
+                color={faceTex ? '#FFFFFF' : '#F2CD37'}
+                map={faceTex ?? undefined}
+                roughness={LEGO_ABS_ROUGHNESS}
+              />
+            </mesh>
+            <MinifigHeadgear
+              style="founder_crown"
+              hairColor="#0F172A"
+              accentColor="#FACC15"
+            />
+          </group>
+        </group>
       </group>
 
       {showAvatar && (
-        <Billboard position={[0, 2.02, 0]} follow>
-          <RoundedBox args={[1.9, 0.34, 0.04]} radius={0.1} smoothness={2}>
-            <meshBasicMaterial color="#0F172A" transparent opacity={0.9} />
+        <Billboard position={[0, 1.98, 0]} follow>
+          <RoundedBox args={[1.55, 0.25, 0.03]} radius={0.07} smoothness={2}>
+            <meshBasicMaterial color="#0B1220" transparent opacity={0.92} />
           </RoundedBox>
           <Text
-            position={[0, 0, 0.03]}
-            fontSize={0.15}
+            position={[0, 0, 0.025]}
+            fontSize={0.115}
             color="#FCD34D"
             anchorX="center"
             anchorY="middle"

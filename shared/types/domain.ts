@@ -48,7 +48,8 @@ export type RunnerProvider =
   | 'cursor'
   | 'antigravity'
   | 'both'
-  | 'ollama';
+  | 'ollama'
+  | 'freellmapi';
 
 export type BridgeMode = 'simulation' | 'real';
 
@@ -144,9 +145,12 @@ export interface KanbanTask {
   priority: 'low' | 'medium' | 'high' | 'critical';
   requiresApproval: boolean;
   approvedByCeo: boolean;
+  codeReviewed?: boolean;
   securityApproved: boolean;
   qaPassed: boolean;
   docsUpdated: boolean;
+  reworkCount?: number;
+  lastRejectionReason?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -209,14 +213,27 @@ export interface BridgeStatus {
   updatedAt: number;
 }
 
+export type DirectiveStepStage =
+  | 'plan'
+  | 'build'
+  | 'review_gate'
+  | 'docs'
+  | 'ceo_approval';
+
 export interface CeoDirectiveStep {
   order: number;
   title: string;
   ownerId: AgentRole;
   handoffToId: AgentRole | null;
   kanbanColumn: KanbanColumnId;
-  status: 'pending' | 'in_progress' | 'handoff' | 'completed';
+  status: 'pending' | 'in_progress' | 'handoff' | 'rework' | 'completed';
   taskId: string;
+  phase?: number;
+  stage?: DirectiveStepStage;
+  reworkTargetOwnerId?: AgentRole | null;
+  reviewVerdict?: 'pending' | 'approved' | 'rejected';
+  reworkCount?: number;
+  reviewNotes?: string | null;
 }
 
 export interface CeoIdeaEvaluation {
@@ -256,7 +273,9 @@ export interface CeoDirective {
   executiveAction?: CeoActionPayload;
   createdAt: number;
   status: 'planning' | 'executing' | 'completed';
+  executionMode?: 'parallel' | 'sequential';
   currentStepIndex: number;
+  currentPhase?: number;
   steps: CeoDirectiveStep[];
 }
 

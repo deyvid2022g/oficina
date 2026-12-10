@@ -17,6 +17,9 @@ export interface BridgeConfig {
   antigravityCliPath: string;
   antigravityLogsDir: string;
   cursorLogsDir: string;
+  freellmapiBaseUrl: string;
+  freellmapiApiKey: string;
+  freellmapiModel: string;
 }
 
 /**
@@ -76,5 +79,8 @@ export function resolveBridgeConfig(
     antigravityCliPath: env('ANTIGRAVITY_CLI_PATH') || '',
     antigravityLogsDir: env('ANTIGRAVITY_LOGS_DIR') || defaultAntigravityLogs,
     cursorLogsDir: env('CURSOR_LOGS_DIR') || defaultCursorLogs,
+    freellmapiBaseUrl: env('FREELLMAPI_BASE_URL') || 'http://localhost:3001/v1',
+    freellmapiApiKey: env('FREELLMAPI_API_KEY') || '',
+    freellmapiModel: env('FREELLMAPI_MODEL') || 'auto',
   };
 }

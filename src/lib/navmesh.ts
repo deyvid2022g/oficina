@@ -222,7 +222,12 @@ export function computeOfficePath(
   let safeTarget: Vec3 = { x: to.x, y: 0, z: to.z };
 
   if (isPointInsideCeoOffice(safeTarget) && !canEnterCeo) {
-    safeTarget = { ...ZONE_ANCHORS.meeting_room_a, y: 0 };
+    // Route to walkable perimeter beside Meeting Room A table (never inside the table center!)
+    safeTarget = {
+      x: Number((ZONE_ANCHORS.meeting_room_a.x + 2.05).toFixed(2)),
+      y: 0,
+      z: ZONE_ANCHORS.meeting_room_a.z,
+    };
   }
 
   if (Math.hypot(safeTarget.x - from.x, safeTarget.z - from.z) < 0.15) {
@@ -381,7 +386,10 @@ export function computeOfficePath(
   }
 
   const last = smoothed[smoothed.length - 1]!;
-  if (Math.hypot(last.x - safeTarget.x, last.z - safeTarget.z) > 0.05) {
+  if (
+    Math.hypot(last.x - safeTarget.x, last.z - safeTarget.z) > 0.05 &&
+    !isPointBlocked(safeTarget.x, safeTarget.z, 0, canEnterCeo, 0.02)
+  ) {
     smoothed.push(safeTarget);
   }
 

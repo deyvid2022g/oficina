@@ -51,45 +51,58 @@ export function MeetingPanel() {
       {/* Launcher */}
       <form
         onSubmit={handleStart}
-        className="rounded-xl border border-slate-800 bg-slate-900/80 p-4"
+        className="rounded-xl border border-slate-800/90 bg-[#111A2C] p-4 shadow-lg"
       >
-        <h2 className="flex items-center gap-2 text-sm font-bold text-white">
+        <h2 className="flex items-center gap-2 text-sm font-bold tracking-tight text-white">
           <Video className="h-4 w-4 text-emerald-400" />
           Convocar Sala de Juntas (2–4 agentes)
         </h2>
 
-        <div className="mt-3">
-          <label className="block text-[11px] font-semibold uppercase text-slate-400">
+        <div className="mt-3.5">
+          <label
+            htmlFor="meeting-topic-input"
+            className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400"
+          >
             Tema de la Reunión
           </label>
           <input
+            id="meeting-topic-input"
             type="text"
             value={topic}
             onChange={(e) => setTopic(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+            className="mt-1.5 w-full rounded-lg border border-slate-700/80 bg-[#0B1220] px-3 py-2 text-xs text-white focus:border-amber-400/60 focus:outline-none"
           />
         </div>
 
-        <div className="mt-3">
-          <label className="block text-[11px] font-semibold uppercase text-slate-400">
-            Sala (Planta Alta)
+        <div className="mt-3.5">
+          <label
+            htmlFor="meeting-room-select"
+            className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400"
+          >
+            Sala (Ala Norte)
           </label>
           <select
+            id="meeting-room-select"
             value={roomId}
             onChange={(e) =>
               setRoomId(e.target.value as 'meeting_room_a' | 'meeting_room_b')
             }
-            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+            className="mt-1.5 w-full rounded-lg border border-slate-700/80 bg-[#0B1220] px-3 py-2 text-xs text-white focus:border-amber-400/60 focus:outline-none"
           >
             <option value="meeting_room_a">Sala de Juntas A (Oeste)</option>
             <option value="meeting_room_b">Sala de Juntas B (Este)</option>
           </select>
         </div>
 
-        <div className="mt-3">
-          <label className="block text-[11px] font-semibold uppercase text-slate-400">
-            Participantes ({selectedIds.length}/4)
-          </label>
+        <div className="mt-3.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              Participantes
+            </span>
+            <span className="font-mono text-[11px] tabular-nums text-emerald-400">
+              {selectedIds.length}/4
+            </span>
+          </div>
           <div className="mt-2 grid grid-cols-2 gap-1.5">
             {profileList.map((agent) => {
               const checked = selectedIds.includes(agent.id);
@@ -98,14 +111,14 @@ export function MeetingPanel() {
                   key={agent.id}
                   type="button"
                   onClick={() => toggleParticipant(agent.id)}
-                  className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-left text-[11px] font-semibold transition ${
+                  className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] font-semibold transition ${
                     checked
-                      ? 'border-emerald-500 bg-emerald-950/60 text-emerald-200'
-                      : 'border-slate-800 bg-slate-950 text-slate-400 hover:border-slate-700'
+                      ? 'border-emerald-500/70 bg-emerald-950/60 text-emerald-200'
+                      : 'border-slate-800 bg-[#0B1220] text-slate-400 hover:border-slate-700 hover:text-slate-200'
                   }`}
                 >
                   <span
-                    className="h-2.5 w-2.5 shrink-0 rounded-sm"
+                    className="h-2.5 w-2.5 shrink-0 rounded-[3px] ring-1 ring-white/15"
                     style={{ backgroundColor: agent.legoColors.torso }}
                   />
                   <span className="truncate">{agent.displayName}</span>
@@ -119,44 +132,79 @@ export function MeetingPanel() {
           <button
             type="submit"
             disabled={selectedIds.length < 2}
-            className="flex-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-40"
+            className="flex-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white transition hover:bg-emerald-500 disabled:opacity-40"
           >
             Iniciar Reunión
           </button>
           <button
             type="button"
             onClick={() => stepSimulation(5)}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+            className="rounded-lg border border-slate-700/80 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-200 transition hover:bg-slate-700"
           >
-            Avanzar +5 Ticks
+            +5 Ticks
           </button>
+        </div>
+
+        {/* Quick Meeting Presets (consolidated cleanly inside Juntas) */}
+        <div className="mt-4 border-t border-slate-800 pt-3">
+          <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Plantillas rápidas
+          </p>
+          <div className="mt-2 grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                startMeeting(
+                  'Arquitectura, Seguridad y Release',
+                  ['ai_ceo', 'tech_lead', 'developer', 'security_auditor'],
+                  'meeting_room_a',
+                )
+              }
+              className="rounded-lg border border-slate-800 bg-[#0B1220] px-2.5 py-1.5 text-left text-[11px] font-semibold text-slate-300 transition hover:border-emerald-500/50 hover:text-white"
+            >
+              Comité Técnico & Sec
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                startMeeting(
+                  'Estrategia Producto, Diseño y Crecimiento',
+                  ['ai_ceo', 'product_manager', 'designer', 'content_strategist'],
+                  'meeting_room_b',
+                )
+              }
+              className="rounded-lg border border-slate-800 bg-[#0B1220] px-2.5 py-1.5 text-left text-[11px] font-semibold text-slate-300 transition hover:border-amber-400/50 hover:text-white"
+            >
+              Producto & Marketing
+            </button>
+          </div>
         </div>
       </form>
 
       {/* Active Meetings & Minutes */}
       <div className="space-y-4 lg:col-span-2">
         {meetings.length === 0 ? (
-          <div className="flex h-64 flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 bg-slate-900/40 text-center">
-            <Users className="h-8 w-8 text-slate-600" />
-            <p className="mt-2 text-sm font-semibold text-slate-300">
+          <div className="flex h-64 flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 bg-[#111A2C]/60 text-center">
+            <Users className="h-8 w-8 text-slate-500" />
+            <p className="mt-2.5 text-sm font-semibold text-slate-200">
               No hay reuniones activas todavía
             </p>
-            <p className="mt-1 text-xs text-slate-500">
-              Convoca de 2 a 4 agentes para debatir por turnos y generar una Minuta Automática.
+            <p className="mt-1 max-w-md text-xs text-slate-400">
+              Convoca de 2 a 4 agentes para debatir por turnos en la oficina 3D y generar una Minuta Automática.
             </p>
           </div>
         ) : (
           [...meetings].reverse().map((meeting) => (
             <article
               key={meeting.id}
-              className="rounded-xl border border-slate-800 bg-slate-900/80 p-4"
+              className="rounded-xl border border-slate-800/90 bg-[#111A2C] p-4 shadow-lg"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-extrabold text-white">
+                  <h3 className="text-sm font-bold tracking-tight text-white">
                     {meeting.topic}
                   </h3>
-                  <p className="text-xs text-slate-400">
+                  <p className="mt-0.5 text-xs text-slate-400">
                     {meeting.roomId === 'meeting_room_a'
                       ? 'Sala de Juntas A'
                       : 'Sala de Juntas B'}{' '}
@@ -167,10 +215,10 @@ export function MeetingPanel() {
                   </p>
                 </div>
                 <span
-                  className={`rounded px-2 py-0.5 font-mono text-[11px] font-bold uppercase ${
+                  className={`rounded-md px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider ${
                     meeting.status === 'completed'
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-amber-500 text-slate-950'
+                      ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
+                      : 'bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/40'
                   }`}
                 >
                   {meeting.status}
@@ -182,9 +230,9 @@ export function MeetingPanel() {
                 {meeting.turns.map((turn, idx) => (
                   <div
                     key={`${meeting.id}-turn-${idx}`}
-                    className="rounded-lg border border-slate-800 bg-slate-950/80 p-2.5 text-xs"
+                    className="rounded-lg border border-slate-800/90 bg-[#0B1220] p-2.5 text-xs leading-relaxed"
                   >
-                    <span className="font-bold text-amber-300">
+                    <span className="font-semibold text-amber-300">
                       {(profiles[turn.speakerId] ?? AGENT_PROFILES.developer).displayName}:
                     </span>{' '}
                     <span className="text-slate-200">{turn.text}</span>

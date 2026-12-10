@@ -7,6 +7,7 @@ import { TopHudBar } from './hud/TopHudBar';
 import { KanbanBoard } from './kanban/KanbanBoard';
 import { MeetingPanel } from './meetings/MeetingPanel';
 import { OrgChartPanel } from './org/OrgChartPanel';
+import { GoogleWorkspacePanel } from './workspace/GoogleWorkspacePanel';
 import { AgentInspectorModal } from './modals/AgentInspectorModal';
 
 const OfficeScene = dynamic(
@@ -14,8 +15,9 @@ const OfficeScene = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="flex h-full items-center justify-center bg-slate-950 text-sm text-slate-400">
-        Cargando oficina 3D estilo LEGO...
+      <div className="flex h-full flex-col items-center justify-center gap-3 bg-[#152033] text-sm text-slate-300">
+        <div className="h-8 w-8 animate-spin rounded-full border-2 border-slate-600 border-t-amber-400" />
+        <span>Cargando oficina 3D estilo LEGO...</span>
       </div>
     ),
   },
@@ -66,6 +68,7 @@ export function WorkspaceShell() {
         {activePanel === 'kanban' && <KanbanBoard />}
         {activePanel === 'meetings' && <MeetingPanel />}
         {activePanel === 'org' && <OrgChartPanel />}
+        {activePanel === 'workspace' && <GoogleWorkspacePanel />}
       </main>
 
       <AgentInspectorModal />

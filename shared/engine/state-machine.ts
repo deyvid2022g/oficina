@@ -80,6 +80,8 @@ export interface AnimationContext {
   isMoving: boolean;
   runnerStatus: RunnerStatus;
   justCompleted?: boolean;
+  /** When false during review/a2a (standing beside a desk), never play seated typing animation. */
+  isSeated?: boolean;
 }
 
 export function deriveAgentAnimation(ctx: AnimationContext): AgentAnimation {
@@ -96,8 +98,9 @@ export function deriveAgentAnimation(ctx: AnimationContext): AgentAnimation {
     case 'meeting':
     case 'a2a':
       return 'talk';
-    case 'desk':
     case 'review':
+      return ctx.isSeated === false ? 'talk' : 'sit_type';
+    case 'desk':
       return 'sit_type';
     case 'idle':
     default:
@@ -111,6 +114,8 @@ export interface DestinationContext {
   targetAgentId?: AgentRole | null;
   /** When true in A2A, this agent is the receiver and stays seated at their desk. */
   stayAtOwnDesk?: boolean;
+  /** When set in A2A, route this agent to a shared meeting room (e.g. CEO meeting a non-exec visitor). */
+  forceMeetingRoom?: 'meeting_room_a' | 'meeting_room_b';
   /** 0-based position in the visitor queue when multiple agents want to talk to the same colleague. */
   queueIndex?: number;
   profiles?: Record<string, AgentProfile>;
@@ -143,12 +148,52 @@ export function getDeskVisitorPosition(
   targetAgentId: AgentRole,
   profiles: Record<string, AgentProfile> = AGENT_PROFILES,
 ): Vec3 {
+  return getDeskVisitorSlot(targetAgentId, 0, profiles).position;
+}
+
+/**
+ * Returns one of 6 well-spaced, room-safe standing visitor spots around a colleague's desk
+ * so multiple simultaneous visitors NEVER stack on top of each other or clip into walls.
+ */
+export function getDeskVisitorSlot(
+  targetAgentId: AgentRole,
+  slotIndex: number,
+  profiles: Record<string, AgentProfile> = AGENT_PROFILES,
+): { position: Vec3; facingYaw: number } {
   const desk = profiles[targetAgentId]?.deskPosition ?? ZONE_ANCHORS.reception;
-  return {
-    x: Number((desk.x + 1.35).toFixed(2)),
+  const chairZ = desk.z + 0.78;
+  const safeIdx = Math.max(0, Math.floor(slotIndex)) % 6;
+
+  // Arc offsets around the front/sides of the desk (spaced >= 1.5m apart, never inside tabletop)
+  const offsets: ReadonlyArray<readonly [number, number]> = [
+    [1.35, 0.72],
+    [-1.35, 0.72],
+    [0.95, 2.02],
+    [-0.95, 2.02],
+    [2.15, 1.85],
+    [-2.15, 1.85],
+  ];
+  const [ox, oz] = offsets[safeIdx]!;
+
+  let x = desk.x + ox;
+  let z = desk.z + oz;
+
+  // Keep cleanly inside office perimeter walls
+  x = Math.max(-14.1, Math.min(14.1, x));
+  z = Math.max(-10.6, Math.min(10.6, z));
+
+  // Keep north-side desks (Marketing/Security) north of the z=3.2 glass divider
+  if (desk.z < 2.8 && Math.abs(desk.x) >= 6.0 && z > 2.45) {
+    z = 2.45;
+  }
+
+  const pos: Vec3 = {
+    x: Number(x.toFixed(2)),
     y: desk.y,
-    z: Number((desk.z + 0.72).toFixed(2)),
+    z: Number(z.toFixed(2)),
   };
+  const facingYaw = Math.atan2(desk.x - pos.x, chairZ - pos.z);
+  return { position: pos, facingYaw };
 }
 
 export function getCafeteriaSlotPosition(agentId: AgentRole): Vec3 {
@@ -160,6 +205,45 @@ export function getCafeteriaSlotPosition(agentId: AgentRole): Vec3 {
     x: Number((cafe.x - 2.7 + col * 1.8).toFixed(2)),
     y: cafe.y,
     z: Number((cafe.z + 1.2 + row * 1.45).toFixed(2)),
+  };
+}
+
+/**
+ * Returns an unobstructed chair or outer perimeter spot around a round meeting table
+ * (never the blocked center of the table!).
+ */
+export function getMeetingRoomSeatPosition(
+  room: 'meeting_room_a' | 'meeting_room_b',
+  slotIndex: number,
+): { position: Vec3; isSeated: boolean; facingYaw: number } {
+  const anchor = ZONE_ANCHORS[room];
+  const safeSlot = Math.max(0, Math.floor(slotIndex));
+  if (safeSlot < 4) {
+    const angle = safeSlot * (Math.PI / 2);
+    const dx = Math.cos(angle) * 2.05;
+    const dz = Math.sin(angle) * 2.05;
+    return {
+      position: {
+        x: Number((anchor.x + dx).toFixed(2)),
+        y: anchor.y,
+        z: Number((anchor.z + dz).toFixed(2)),
+      },
+      isSeated: true,
+      facingYaw: Math.atan2(-dx, -dz),
+    };
+  }
+  // Overflow slots (5+ simultaneous visitors) stand neatly on the outer diagonal ring
+  const overflowAngle = Math.PI / 4 + ((safeSlot - 4) % 4) * (Math.PI / 2);
+  const dx = Math.cos(overflowAngle) * 2.65;
+  const dz = Math.sin(overflowAngle) * 2.65;
+  return {
+    position: {
+      x: Number((anchor.x + dx).toFixed(2)),
+      y: anchor.y,
+      z: Number((anchor.z + dz).toFixed(2)),
+    },
+    isSeated: false,
+    facingYaw: Math.atan2(-dx, -dz),
   };
 }
 
@@ -186,21 +270,12 @@ export function resolveAgentDestination(
 
   if (activityState === 'meeting') {
     const room = context.meetingRoomId ?? 'meeting_room_a';
-    const anchor = ZONE_ANCHORS[room];
-    const seatIdx = context.meetingSeatIndex ?? 0;
-    const angle = (seatIdx % 4) * (Math.PI / 2);
-    const dx = Math.cos(angle) * 2.05;
-    const dz = Math.sin(angle) * 2.05;
+    const seat = getMeetingRoomSeatPosition(room, context.meetingSeatIndex ?? 0);
     return {
       zoneId: room,
-      position: {
-        x: Number((anchor.x + dx).toFixed(2)),
-        y: anchor.y,
-        z: Number((anchor.z + dz).toFixed(2)),
-      },
-      isSeated: true,
-      // Face inward toward the center of the round meeting table
-      facingYaw: Math.atan2(-dx, -dz),
+      position: seat.position,
+      isSeated: seat.isSeated,
+      facingYaw: seat.facingYaw,
       monitorActive: false,
       consumesTokens: true,
     };
@@ -210,6 +285,21 @@ export function resolveAgentDestination(
     (activityState === 'a2a' || activityState === 'review') &&
     context.targetAgentId
   ) {
+    if (context.forceMeetingRoom) {
+      const seat = getMeetingRoomSeatPosition(
+        context.forceMeetingRoom,
+        context.queueIndex ?? 0,
+      );
+      return {
+        zoneId: context.forceMeetingRoom,
+        position: seat.position,
+        isSeated: seat.isSeated,
+        facingYaw: seat.facingYaw,
+        monitorActive: false,
+        consumesTokens: true,
+      };
+    }
+
     if (context.stayAtOwnDesk) {
       return {
         zoneId: profile.homeZoneId,
@@ -225,29 +315,28 @@ export function resolveAgentDestination(
     const targetProfile =
       profiles[context.targetAgentId] ?? AGENT_PROFILES.developer;
     if (canAgentAccessZone(agentId, targetProfile.homeZoneId, profiles)) {
-      const basePos = getDeskVisitorPosition(context.targetAgentId, profiles);
-      const queueOffset = Math.max(0, context.queueIndex ?? 0) * 1.1;
+      const slot = getDeskVisitorSlot(
+        context.targetAgentId,
+        context.queueIndex ?? 0,
+        profiles,
+      );
       return {
         zoneId: targetProfile.homeZoneId,
-        position: {
-          x: Number((basePos.x + queueOffset).toFixed(2)),
-          y: basePos.y,
-          z: basePos.z,
-        },
+        position: slot.position,
         isSeated: false,
-        // Face -X toward the colleague seated in their chair
-        facingYaw: -Math.PI / 2,
+        facingYaw: slot.facingYaw,
         monitorActive: false,
         consumesTokens: true,
       };
     }
 
-    // Target is in a restricted zone (e.g., CEO Office): meet in Meeting Room A instead.
+    // Target is in a restricted zone (e.g., CEO Office): use distinct chairs around Meeting Room A table!
+    const seat = getMeetingRoomSeatPosition('meeting_room_a', context.queueIndex ?? 0);
     return {
       zoneId: 'meeting_room_a',
-      position: { ...ZONE_ANCHORS.meeting_room_a },
-      isSeated: false,
-      facingYaw: 0,
+      position: seat.position,
+      isSeated: seat.isSeated,
+      facingYaw: seat.facingYaw,
       monitorActive: false,
       consumesTokens: true,
     };

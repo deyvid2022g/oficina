@@ -10,11 +10,11 @@ import {
   Play,
   Radio,
   RotateCcw,
-  ShieldAlert,
   StepForward,
   Target,
   Users,
   Video,
+  Zap,
 } from 'lucide-react';
 import {
   useOfficeStore,
@@ -27,6 +27,7 @@ export function TopHudBar() {
   const bridgeStatus = useOfficeStore((s) => s.bridgeStatus);
   const agents = useOfficeStore((s) => s.agents);
   const tasks = useOfficeStore((s) => s.tasks);
+  const meetings = useOfficeStore((s) => s.meetings);
   const activePanel = useOfficeStore((s) => s.activePanel);
   const cameraMode = useOfficeStore((s) => s.cameraMode);
   const wsConnectionState = useOfficeStore((s) => s.wsConnectionState);
@@ -45,109 +46,123 @@ export function TopHudBar() {
   const agentList = Object.values(agents);
   const activeCount = agentList.filter((a) => a.consumesTokens).length;
   const openTasksCount = tasks.filter((t) => t.column !== 'DONE').length;
+  const activeMeetingsCount = meetings.filter((m) => m.status !== 'completed').length;
   const isFocusMode = bridgeStatus.autoSprintEnabled === false;
+  const isRealMode = bridgeStatus.mode === 'real';
 
   const navItems: Array<{
     id: ActivePanel;
     label: string;
-    badge?: number;
+    count?: number;
     icon: React.ReactNode;
   }> = [
     { id: 'office', label: 'Oficina 3D', icon: <Building2 className="h-3.5 w-3.5" /> },
     {
       id: 'kanban',
       label: 'Kanban',
-      badge: openTasksCount,
+      count: openTasksCount,
       icon: <Kanban className="h-3.5 w-3.5" />,
     },
-    { id: 'meetings', label: 'Juntas', icon: <Video className="h-3.5 w-3.5" /> },
+    {
+      id: 'meetings',
+      label: 'Juntas',
+      count: activeMeetingsCount > 0 ? activeMeetingsCount : undefined,
+      icon: <Video className="h-3.5 w-3.5" />,
+    },
     {
       id: 'org',
-      label: 'Equipo / RRHH',
-      badge: agentList.length,
+      label: 'Equipo',
+      count: agentList.length,
       icon: <Users className="h-3.5 w-3.5" />,
+    },
+    {
+      id: 'workspace',
+      label: 'Google',
+      icon: <HardDrive className="h-3.5 w-3.5" />,
     },
   ];
 
-  const cameraOptions: Array<{ id: CameraMode; label: string }> = [
-    { id: 'orbit', label: 'Libre' },
-    { id: 'first_person', label: '1ª' },
-    { id: 'second_person', label: '2ª' },
-    { id: 'third_person', label: '3ª' },
+  const cameraOptions: Array<{ id: CameraMode; label: string; title: string }> = [
+    { id: 'orbit', label: 'Libre', title: 'Cámara orbital libre' },
+    { id: 'first_person', label: '1ª', title: 'Cámara en primera persona (WASD + arrastrar)' },
+    { id: 'second_person', label: '2ª', title: 'Cámara frontal segunda persona' },
+    { id: 'third_person', label: '3ª', title: 'Cámara seguimiento tercera persona' },
   ];
 
   return (
-    <header className="z-30 border-b border-slate-800/80 bg-slate-950/90 shadow-lg backdrop-blur-md">
-      <div className="mx-auto flex max-w-[1680px] flex-wrap items-center justify-between gap-2.5 px-4 py-2">
-        {/* Brand + Live Status */}
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-amber-400 to-orange-500 font-black text-slate-950 shadow">
+    <header className="z-30 shrink-0 border-b border-slate-800 bg-[#0B1220]">
+      <div className="mx-auto flex max-w-[1680px] items-center justify-between gap-2 px-3 py-2.5">
+        {/* Zone 1: Brand + quiet tabular status */}
+        <div className="flex shrink-0 items-center gap-2.5">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-400 text-xs font-extrabold tracking-tight text-slate-950">
             LC
           </div>
           <div className="leading-tight">
-            <div className="flex items-center gap-2">
-              <h1 className="text-sm font-extrabold tracking-tight text-white">
-                LegoAgent Corp
-              </h1>
-              <span
-                title="Estado persistido automáticamente"
-                className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300"
-              >
-                <HardDrive className="h-2.5 w-2.5" />
-                Auto-guardado
-              </span>
-            </div>
-            <p className="text-[10px] text-slate-400">
-              <span className="font-semibold text-emerald-400">
-                {activeCount} activos
-              </span>{' '}
-              · {agentList.length - activeCount} en espera · Tick {tick}
+            <h1 className="whitespace-nowrap text-sm font-bold tracking-tight text-white">
+              LegoAgent Corp
+            </h1>
+            <p className="whitespace-nowrap font-mono text-[11px] tabular-nums text-slate-400">
+              <span className="text-emerald-400">{activeCount} activos</span>
+              <span aria-hidden="true"> · </span>
+              <span>{agentList.length - activeCount} libres</span>
+              <span aria-hidden="true"> · </span>
+              <span>Tick {tick}</span>
             </p>
           </div>
         </div>
 
-        {/* Center Segmented Navigation + Camera POV */}
-        <div className="flex flex-wrap items-center gap-2">
-          <nav className="flex items-center gap-0.5 rounded-xl border border-slate-800 bg-slate-900/90 p-1">
-            {navItems.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActivePanel(item.id)}
-                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
-                  activePanel === item.id
-                    ? 'bg-blue-600 text-white shadow-sm'
-                    : 'text-slate-400 hover:bg-slate-800 hover:text-white'
-                }`}
-              >
-                {item.icon}
-                <span>{item.label}</span>
-                {typeof item.badge === 'number' && (
-                  <span
-                    className={`rounded-full px-1.5 py-0.2 text-[9px] font-bold ${
-                      activePanel === item.id
-                        ? 'bg-blue-500/60 text-white'
-                        : 'bg-slate-800 text-slate-300'
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
-                )}
-              </button>
-            ))}
+        {/* Zone 2: Clean segmented navigation + Camera POV */}
+        <div className="flex min-w-0 items-center gap-2 overflow-x-auto">
+          <nav
+            aria-label="Vistas principales"
+            className="flex shrink-0 items-center gap-0.5 rounded-lg border border-slate-800 bg-[#111A2C] p-1"
+          >
+            {navItems.map((item) => {
+              const active = activePanel === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  title={
+                    item.id === 'workspace'
+                      ? 'Google Drive y Gmail'
+                      : item.label
+                  }
+                  onClick={() => setActivePanel(item.id)}
+                  className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1.5 text-xs font-semibold transition-colors ${
+                    active
+                      ? 'bg-slate-800 text-white'
+                      : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
+                  }`}
+                >
+                  {item.icon}
+                  <span>{item.label}</span>
+                  {typeof item.count === 'number' && (
+                    <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                      {item.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </nav>
 
           {activePanel === 'office' && (
-            <div className="flex items-center gap-0.5 rounded-xl border border-slate-800 bg-slate-900/90 p-1">
-              <Camera className="mx-1.5 h-3.5 w-3.5 text-sky-400" />
+            <div
+              role="group"
+              aria-label="Modo de cámara"
+              className="hidden shrink-0 items-center gap-0.5 rounded-lg border border-slate-800 bg-[#111A2C] p-1 md:flex"
+            >
+              <Camera className="mx-1.5 h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
               {cameraOptions.map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
+                  title={opt.title}
                   onClick={() => setCameraMode(opt.id)}
-                  className={`rounded-lg px-2 py-1 text-[11px] font-bold transition ${
+                  className={`whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
                     cameraMode === opt.id
-                      ? 'bg-sky-500 text-slate-950 shadow-sm'
+                      ? 'bg-sky-500 text-slate-950'
                       : 'text-slate-400 hover:bg-slate-800 hover:text-white'
                   }`}
                 >
@@ -158,53 +173,60 @@ export function TopHudBar() {
           )}
         </div>
 
-        {/* Right Controls: Dual Mode + Compact Actions + CEO */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          {/* Live Real Bridge Status Pill */}
+        {/* Zone 3: Simulation controls, Full-Team Sprint, Mode & CEO */}
+        <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
-            onClick={() => setMode('real')}
-            title="Reconectar con el puente local (127.0.0.1:55211)"
-            className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[11px] font-bold transition ${
-              wsConnectionState === 'connected'
-                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                : 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+            onClick={() => setMode(isRealMode ? 'simulation' : 'real')}
+            title={
+              isRealMode
+                ? 'Conectado a puente local. Clic para volver a Simulación.'
+                : 'Simulación local activa. Clic para conectar con puente local (127.0.0.1:55211).'
+            }
+            className={`hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors xl:flex ${
+              isRealMode && wsConnectionState === 'connected'
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                : isRealMode
+                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                  : 'border-slate-800 bg-[#111A2C] text-slate-300 hover:border-slate-700 hover:text-white'
             }`}
           >
-            <Radio className="h-3.5 w-3.5" />
+            <Radio className="h-3.5 w-3.5" aria-hidden="true" />
             <span>
-              {wsConnectionState === 'connected'
-                ? 'Puente Real Conectado'
-                : 'Reconectando Puente...'}
+              {isRealMode
+                ? wsConnectionState === 'connected'
+                  ? 'Puente Real'
+                  : 'Conectando...'
+                : 'Simulación'}
             </span>
           </button>
 
-          {/* Modo Foco: termina lo actual y NO crea sprints automáticos */}
           <button
             type="button"
             onClick={toggleAutoSprint}
             title={
               isFocusMode
-                ? 'Modo Foco ACTIVO: al terminar las tareas actuales, el equipo descansa (0 tokens) sin abrir nuevos sprints'
-                : 'Activar Modo Foco (terminar lo actual y no crear más sprints automáticos)'
+                ? 'Modo Foco ON: al terminar las tareas actuales el equipo espera órdenes (0 tokens).'
+                : 'Modo Continuo: el equipo encadena tareas automáticamente. Clic para activar Modo Foco.'
             }
-            className={`flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[11px] font-bold transition ${
+            className={`hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors lg:flex ${
               isFocusMode
-                ? 'border-sky-400 bg-sky-500/20 text-sky-200 shadow-sm'
-                : 'border-slate-800 bg-slate-900/90 text-slate-400 hover:bg-slate-800 hover:text-white'
+                ? 'border-sky-400/50 bg-sky-500/15 text-sky-200'
+                : 'border-slate-800 bg-[#111A2C] text-slate-400 hover:border-slate-700 hover:text-white'
             }`}
           >
-            <Target className="h-3.5 w-3.5" />
-            <span>{isFocusMode ? 'Modo Foco ON' : 'Modo Foco'}</span>
+            <Target className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{isFocusMode ? 'Foco ON' : 'Foco'}</span>
           </button>
 
-          {/* Compact Icon Controls */}
-          <div className="flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-900/90 p-1">
+          {/* Compact Playback Toolbar (No duplicate meeting or A2A demo buttons) */}
+          <div className="flex shrink-0 items-center gap-0.5 rounded-lg border border-slate-800 bg-[#111A2C] p-1">
             <button
               type="button"
               onClick={togglePlay}
-              title={bridgeStatus.running ? 'Pausar' : 'Reanudar'}
-              className="rounded-lg p-1.5 text-slate-200 hover:bg-slate-800"
+              aria-label={bridgeStatus.running ? 'Pausar simulación' : 'Reanudar simulación'}
+              title={bridgeStatus.running ? 'Pausar simulación' : 'Reanudar simulación'}
+              className="rounded-md p-1.5 text-slate-200 transition-colors hover:bg-slate-800"
             >
               {bridgeStatus.running ? (
                 <Pause className="h-3.5 w-3.5 text-amber-400" />
@@ -215,51 +237,55 @@ export function TopHudBar() {
             <button
               type="button"
               onClick={() => stepSimulation(1)}
+              aria-label="Avanzar 1 tick"
               title="Avanzar 1 Tick"
-              className="rounded-lg p-1.5 text-sky-400 hover:bg-slate-800"
+              className="rounded-md p-1.5 text-sky-400 transition-colors hover:bg-slate-800"
             >
               <StepForward className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
-              onClick={() => triggerScenario('security_audit_a2a')}
-              title="Demo A2A Seguridad"
-              className="rounded-lg p-1.5 text-amber-400 hover:bg-slate-800"
-            >
-              <ShieldAlert className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => triggerScenario('architecture_meeting')}
-              title="Convocar Junta"
-              className="rounded-lg p-1.5 text-emerald-400 hover:bg-slate-800"
-            >
-              <Video className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
               onClick={() => resetSimulation(42)}
+              aria-label="Reiniciar oficina"
               title="Reiniciar oficina"
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+              className="rounded-md p-1.5 text-slate-400 transition-colors hover:bg-slate-800 hover:text-white"
             >
               <RotateCcw className="h-3.5 w-3.5" />
             </button>
           </div>
 
+          {/* Primary Action: Activate ALL 12 Agents Concurrently */}
+          <button
+            type="button"
+            onClick={() => triggerScenario('full_company_sprint')}
+            title="Activa todos los departamentos a la vez con revisiones SI/NO (Seguridad, QA, Docs) hasta aprobación final del AI CEO"
+            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-2.5 py-1.5 text-xs font-bold text-emerald-300 transition-colors hover:bg-emerald-600/35 hover:text-emerald-200"
+          >
+            <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Trabajar Todos</span>
+          </button>
+
           <button
             type="button"
             onClick={() => selectAgent('ai_ceo')}
-            className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-400 to-orange-400 px-3 py-1.5 text-xs font-extrabold text-slate-950 shadow hover:brightness-110"
+            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-bold text-slate-950 transition-colors hover:bg-amber-300"
           >
-            <Crown className="h-3.5 w-3.5" />
+            <Crown className="h-3.5 w-3.5" aria-hidden="true" />
             AI CEO
           </button>
         </div>
       </div>
 
-      {wsError && (
-        <div className="border-t border-red-900/60 bg-red-950/80 px-4 py-1 text-center text-[11px] text-red-200">
-          {wsError}
+      {wsError && isRealMode && (
+        <div className="flex items-center justify-center gap-3 border-t border-amber-900/50 bg-amber-950/70 px-4 py-1 text-[11px] text-amber-200">
+          <span>{wsError}</span>
+          <button
+            type="button"
+            onClick={() => setMode('simulation')}
+            className="underline hover:text-white"
+          >
+            Volver a Simulación
+          </button>
         </div>
       )}
     </header>

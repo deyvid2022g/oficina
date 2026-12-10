@@ -24,7 +24,8 @@ export const DEFAULT_BRIDGE_HTTP_URL = `http://${DEFAULT_BRIDGE_HOST}:${DEFAULT_
 export type SimulationScenarioId =
   | 'feature_delivery'
   | 'security_audit_a2a'
-  | 'architecture_meeting';
+  | 'architecture_meeting'
+  | 'full_company_sprint';
 
 export type ServerToClientMessage =
   | { type: 'snapshot'; payload: OfficeSnapshot }

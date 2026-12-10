@@ -1,6 +1,6 @@
-# Documentación Operativa y Plan de Release - LegoAgent Corp
+# Documentaciï¿½n Operativa y Plan de Release - LegoAgent Corp
 
-## 1. Descripción del Proyecto
+## 1. Descripciï¿½n del Proyecto
 LegoAgent Corp Platform (v1.0.0)
 
 ## 2. Pasos de Despliegue
@@ -10,6 +10,6 @@ LegoAgent Corp Platform (v1.0.0)
 4. Detener servicios: ./stop.ps1
 
 ## 3. Changelog (v1.0.0)
-- Implementación completa de agentes de simulación e integración real con Antigravity.
-- Suite de pruebas y validación QA integrada.
-- Documentación técnica y plan de release automatizado.
+- Implementaciï¿½n completa de agentes de simulaciï¿½n e integraciï¿½n real con Antigravity.
+- Suite de pruebas y validaciï¿½n QA integrada.
+- Documentaciï¿½n tï¿½cnica y plan de release automatizado.

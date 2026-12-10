@@ -55,15 +55,35 @@ describe('Máquina de estados por prioridad', () => {
     expect(dest.monitorActive).toBe(false);
   });
 
-  it('bloquea acceso al CEO Office en NavMesh para agentes no autorizados', () => {
+  it('bloquea acceso al CEO Office en NavMesh y sienta visitantes A2A en sillas distintas sin encimarlos ni meterlos en la mesa', () => {
     expect(canAgentAccessZone('developer', 'ceo_office')).toBe(false);
     expect(canAgentAccessZone('ai_ceo', 'ceo_office')).toBe(true);
 
-    // Si el Developer inicia A2A con el AI CEO, se redirige a meeting_room_a
-    const dest = resolveAgentDestination('developer', 'a2a', {
+    const dest0 = resolveAgentDestination('doc_engineer', 'a2a', {
       targetAgentId: 'ai_ceo',
+      queueIndex: 0,
     });
-    expect(dest.zoneId).toBe('meeting_room_a');
+    const dest1 = resolveAgentDestination('release_manager', 'a2a', {
+      targetAgentId: 'ai_ceo',
+      queueIndex: 1,
+    });
+    expect(dest0.zoneId).toBe('meeting_room_a');
+    expect(dest1.zoneId).toBe('meeting_room_a');
+    expect(dest0.isSeated).toBe(true);
+    expect(dest1.isSeated).toBe(true);
+
+    // Ninguno cae dentro del centro de la mesa redonda (-10.2, -8.6); radio exacto de silla = 2.05
+    const dist0 = Math.hypot(dest0.position.x - -10.2, dest0.position.z - -8.6);
+    const dist1 = Math.hypot(dest1.position.x - -10.2, dest1.position.z - -8.6);
+    expect(dist0).toBeGreaterThanOrEqual(2.0);
+    expect(dist1).toBeGreaterThanOrEqual(2.0);
+
+    // Dos agentes simultáneos quedan separados en sillas distintas (> 2m entre sí)
+    const separation = Math.hypot(
+      dest0.position.x - dest1.position.x,
+      dest0.position.z - dest1.position.z,
+    );
+    expect(separation).toBeGreaterThan(2.5);
   });
 
   it('deriva correctamente todas las animaciones (idle, walk, sit_type, talk, celebrate, error)', () => {

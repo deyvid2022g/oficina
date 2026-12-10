@@ -547,12 +547,102 @@ export class LocalCliRunner {
     }
   }
 
+  private async dispatchViaFreeLlmApi(
+    agentId: AgentRole,
+    prompt: string,
+  ): Promise<void> {
+    const rawBase = (
+      this.config.freellmapiBaseUrl ||
+      process.env.FREELLMAPI_BASE_URL ||
+      'http://localhost:3001/v1'
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    const apiKey = (
+      this.config.freellmapiApiKey ||
+      process.env.FREELLMAPI_API_KEY ||
+      ''
+    ).trim();
+    const model = (
+      this.config.freellmapiModel ||
+      process.env.FREELLMAPI_MODEL ||
+      'auto'
+    ).trim();
+
+    this.callbacks.onStatus(
+      agentId,
+      'working',
+      `Consultando FreeLLMAPI (${model}): ${prompt.slice(0, 80)}`,
+    );
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+
+    try {
+      const res = await fetch(`${rawBase}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model,
+          messages: [
+            {
+              role: 'system',
+              content: `Eres el agente ${agentId} en LegoAgent Corp. Responde en español claro y accionable.`,
+            },
+            { role: 'user', content: prompt },
+          ],
+          temperature: 0.4,
+          max_tokens: 700,
+        }),
+        signal: AbortSignal.timeout(25_000),
+      });
+
+      if (!res.ok) {
+        const msg = `FreeLLMAPI respondió con estado ${res.status}. Verifica FREELLMAPI_BASE_URL y FREELLMAPI_API_KEY.`;
+        this.callbacks.onStatus(agentId, 'error', msg);
+        this.callbacks.onLog(agentId, 'error', 'freellmapi', msg);
+        this.callbacks.onComplete?.(agentId, false, msg);
+        return;
+      }
+
+      const data = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const reply = data.choices?.[0]?.message?.content?.trim() || '';
+      const routedVia = res.headers.get('x-routed-via');
+      const finalSummary = routedVia
+        ? `${reply}\n\n[FreeLLMAPI · vía ${routedVia}]`
+        : reply || 'FreeLLMAPI completó la solicitud.';
+
+      this.callbacks.onStatus(agentId, 'done', 'Completado vía FreeLLMAPI.');
+      this.callbacks.onLog(agentId, 'success', 'freellmapi', finalSummary);
+      this.callbacks.onComplete?.(agentId, true, finalSummary);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'Error de conexión';
+      const msg = `FreeLLMAPI no responde (${detail}). Verifica que el gateway esté activo en FREELLMAPI_BASE_URL.`;
+      this.callbacks.onStatus(agentId, 'error', msg);
+      this.callbacks.onLog(agentId, 'error', 'freellmapi', msg);
+      this.callbacks.onComplete?.(agentId, false, msg);
+    }
+  }
+
   public async dispatchTask(
     agentId: AgentRole,
     provider: Exclude<RunnerProvider, 'simulation'>,
     prompt: string,
     workspaceCwd: string = process.cwd(),
   ): Promise<void> {
+    if (provider === 'freellmapi') {
+      await this.stopAgent(agentId);
+      await this.dispatchViaFreeLlmApi(agentId, prompt);
+      return;
+    }
+
     if (provider === 'ollama') {
       await this.stopAgent(agentId);
       await this.dispatchViaOllama(agentId, prompt, workspaceCwd);

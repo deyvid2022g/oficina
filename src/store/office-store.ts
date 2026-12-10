@@ -3,6 +3,7 @@
 import { create } from 'zustand';
 import {
   DEFAULT_BRIDGE_WS_URL,
+  DEPARTMENTS,
   SimulationEngine,
   parseServerMessage,
   serializeWsMessage,
@@ -26,8 +27,13 @@ import {
   type ServerToClientMessage,
   type SimulationScenarioId,
 } from '@shared/index';
+import {
+  formatDriveProjectPath,
+  type DriveProjectFolder,
+} from '@/lib/drive-helpers';
+import { formatFreeLlmReplyWithRoute } from '@/lib/freellmapi';
 
-export type ActivePanel = 'office' | 'kanban' | 'meetings' | 'org';
+export type ActivePanel = 'office' | 'kanban' | 'meetings' | 'org' | 'workspace';
 export type FloorFilter = 'all' | 0 | 1;
 export type CameraMode = 'orbit' | 'first_person' | 'second_person' | 'third_person';
 
@@ -51,8 +57,16 @@ export interface OfficeStoreState {
   cameraMode: CameraMode;
   nearbyAgentId: AgentRole | null;
   selectedAgentId: AgentRole | null;
+  driveProjectFolder: DriveProjectFolder | null;
   wsConnectionState: 'disconnected' | 'connecting' | 'connected' | 'error';
   wsError: string | null;
+  freeLlmStatus: {
+    checked: boolean;
+    configured: boolean;
+    reachable: boolean;
+    model: string;
+  } | null;
+  freeLlmLoadingAgents: Record<string, boolean>;
 
   // Actions
   setActivePanel: (panel: ActivePanel) => void;
@@ -60,6 +74,7 @@ export interface OfficeStoreState {
   setCameraMode: (mode: CameraMode) => void;
   setNearbyAgentId: (agentId: AgentRole | null) => void;
   selectAgent: (agentId: AgentRole | null) => void;
+  setDriveProjectFolder: (folder: DriveProjectFolder | null) => void;
   stepSimulation: (steps?: number) => void;
   togglePlay: () => void;
   toggleAutoSprint: () => void;
@@ -81,6 +96,12 @@ export interface OfficeStoreState {
     provider?: RunnerProvider;
     taskId?: string;
   }) => void;
+  checkFreeLlmStatus: () => Promise<void>;
+  sendFreeLlmPrompt: (payload: {
+    agentId: AgentRole;
+    prompt: string;
+    taskId?: string;
+  }) => Promise<void>;
   startMeeting: (
     topic: string,
     participantIds: AgentRole[],
@@ -182,14 +203,34 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
   cameraMode: 'orbit',
   nearbyAgentId: null,
   selectedAgentId: null,
+  driveProjectFolder: null,
   wsConnectionState: 'disconnected',
   wsError: null,
+  freeLlmStatus: null,
+  freeLlmLoadingAgents: {},
 
   setActivePanel: (activePanel) => set({ activePanel }),
   setFloorFilter: (floorFilter) => set({ floorFilter }),
   setCameraMode: (cameraMode) => set({ cameraMode }),
   setNearbyAgentId: (nearbyAgentId) => set({ nearbyAgentId }),
   selectAgent: (selectedAgentId) => set({ selectedAgentId }),
+  setDriveProjectFolder: (driveProjectFolder) => {
+    set({ driveProjectFolder });
+    if (typeof window !== 'undefined') {
+      try {
+        if (driveProjectFolder) {
+          window.localStorage.setItem(
+            'legoagent.driveFolder',
+            JSON.stringify(driveProjectFolder),
+          );
+        } else {
+          window.localStorage.removeItem('legoagent.driveFolder');
+        }
+      } catch {
+        // Ignore storage issues
+      }
+    }
+  },
 
   stepSimulation: (steps = 1) => {
     dispatchToActiveTransport(get, {
@@ -263,6 +304,194 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
     });
   },
 
+  checkFreeLlmStatus: async () => {
+    try {
+      const res = await fetch('/api/llm/freellmapi', {
+        method: 'GET',
+        cache: 'no-store',
+      });
+      const data = (await res.json()) as {
+        configured?: boolean;
+        reachable?: boolean;
+        model?: string;
+      };
+      set({
+        freeLlmStatus: {
+          checked: true,
+          configured: Boolean(data.configured),
+          reachable: Boolean(data.reachable),
+          model: typeof data.model === 'string' && data.model ? data.model : 'auto',
+        },
+      });
+    } catch {
+      set({
+        freeLlmStatus: {
+          checked: true,
+          configured: false,
+          reachable: false,
+          model: 'auto',
+        },
+      });
+    }
+  },
+
+  sendFreeLlmPrompt: async ({ agentId, prompt, taskId }) => {
+    const cleanPrompt = prompt.trim();
+    if (!cleanPrompt) return;
+
+    const preState = get();
+    const profile = preState.profiles[agentId];
+    const deptName = profile ? DEPARTMENTS[profile.departmentId]?.name : undefined;
+
+    // Collect recent conversation turns BEFORE appending the new prompt
+    const priorHistory = preState.recentLogs
+      .filter((log) => log.agentId === agentId)
+      .slice(-10)
+      .map((log) => {
+        const isFounder =
+          log.message.startsWith('Fundador ->') ||
+          log.message.startsWith('Dueño ->');
+        const cleaned = log.message
+          .replace(/^(Fundador|Dueño) -> [^:]+:\s*/, '')
+          .trim();
+        return {
+          role: isFounder ? ('user' as const) : ('assistant' as const),
+          content: cleaned,
+        };
+      })
+      .filter((m) => m.content.length > 0);
+
+    // Log founder message and move the 3D agent to their desk immediately
+    get().sendAgentCommand({
+      agentId,
+      command: 'send_prompt',
+      provider: 'freellmapi',
+      prompt: cleanPrompt,
+      taskId,
+    });
+
+    // If connected to real local bridge WebSocket, let the local bridge execute it
+    if (
+      preState.bridgeStatus.mode === 'real' &&
+      activeSocket &&
+      activeSocket.readyState === WebSocket.OPEN
+    ) {
+      return;
+    }
+
+    const openTasks = preState.tasks.filter((t) => t.column !== 'DONE');
+    const agentTasks = openTasks
+      .filter((t) => t.assigneeId === agentId)
+      .slice(0, 4)
+      .map((t) => `${t.title} [${t.column}]`);
+    const contextParts: string[] = [
+      `Tareas abiertas en oficina: ${openTasks.length}. Completadas: ${preState.tasks.length - openTasks.length}.`,
+    ];
+    if (agentTasks.length > 0) {
+      contextParts.push(`Tus tareas actuales: ${agentTasks.join('; ')}.`);
+    }
+    if (preState.activeDirective) {
+      contextParts.push(`Directiva activa del CEO: "${preState.activeDirective.idea}".`);
+    }
+    if (preState.driveProjectFolder) {
+      contextParts.push(
+        `Carpeta de Google Drive vinculada: "${preState.driveProjectFolder.name}".`,
+      );
+    }
+
+    set((prev) => ({
+      freeLlmLoadingAgents: { ...prev.freeLlmLoadingAgents, [agentId]: true },
+    }));
+
+    try {
+      const res = await fetch('/api/llm/freellmapi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agentId,
+          agentName: profile?.displayName ?? agentId,
+          roleTitle: profile?.title,
+          departmentName: deptName,
+          soulMarkdown: profile?.soulMarkdown,
+          contextSummary: contextParts.join(' '),
+          history: priorHistory,
+          prompt: cleanPrompt,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        reply?: string;
+        model?: string;
+        routedVia?: string | null;
+        configured?: boolean;
+        error?: string;
+      };
+
+      if (res.ok && data.ok && data.reply) {
+        const formatted = formatFreeLlmReplyWithRoute(
+          data.reply,
+          data.routedVia,
+          data.model,
+        );
+        localEngine.recordExternalLog(agentId, 'success', 'freellmapi', formatted);
+        localEngine.setAgentRealStatus(
+          agentId,
+          'done',
+          `Respondió vía FreeLLMAPI${data.routedVia ? ` (${data.routedVia})` : ''}`,
+        );
+        set({
+          freeLlmStatus: {
+            checked: true,
+            configured: true,
+            reachable: true,
+            model: data.model || 'auto',
+          },
+        });
+      } else {
+        const fallbackMsg =
+          data.error ??
+          'No se pudo obtener respuesta de FreeLLMAPI. Verifica FREELLMAPI_API_KEY y FREELLMAPI_BASE_URL en las variables de entorno del servidor.';
+        localEngine.recordExternalLog(agentId, 'warn', 'freellmapi', fallbackMsg);
+        localEngine.setAgentRealStatus(
+          agentId,
+          'idle',
+          'FreeLLMAPI pendiente de configuración en servidor',
+        );
+        set((prev) => ({
+          freeLlmStatus: {
+            checked: true,
+            configured: Boolean(data.configured),
+            reachable: false,
+            model: prev.freeLlmStatus?.model ?? 'auto',
+          },
+        }));
+      }
+
+      const snap = localEngine.getSnapshot();
+      persistLocalSnapshot(snap);
+      useOfficeStore.setState(applySnapshotToState(snap));
+    } catch {
+      localEngine.recordExternalLog(
+        agentId,
+        'warn',
+        'freellmapi',
+        'Error de red consultando /api/llm/freellmapi. Verifica que el servidor y FreeLLMAPI estén activos.',
+      );
+      localEngine.setAgentRealStatus(
+        agentId,
+        'idle',
+        'Sin conexión con FreeLLMAPI',
+      );
+      const snap = localEngine.getSnapshot();
+      persistLocalSnapshot(snap);
+      useOfficeStore.setState(applySnapshotToState(snap));
+    } finally {
+      set((prev) => ({
+        freeLlmLoadingAgents: { ...prev.freeLlmLoadingAgents, [agentId]: false },
+      }));
+    }
+  },
+
   startMeeting: (topic, participantIds, roomId) => {
     dispatchToActiveTransport(get, {
       type: 'meeting.start',
@@ -271,14 +500,33 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
   },
 
   submitCeoIdea: (idea, projectPath, provider) => {
+    const resolvedPath =
+      projectPath?.trim() ||
+      formatDriveProjectPath(get().driveProjectFolder) ||
+      undefined;
     dispatchToActiveTransport(get, {
       type: 'ceo.directive',
       payload: {
         idea,
-        ...(projectPath?.trim() ? { projectPath: projectPath.trim() } : {}),
+        ...(resolvedPath ? { projectPath: resolvedPath } : {}),
         ...(provider ? { provider } : {}),
       },
     });
+
+    // When FreeLLMAPI is selected in web mode, also fetch a real strategic brief from AI CEO
+    if (
+      provider === 'freellmapi' &&
+      !(
+        get().bridgeStatus.mode === 'real' &&
+        activeSocket &&
+        activeSocket.readyState === WebSocket.OPEN
+      )
+    ) {
+      void get().sendFreeLlmPrompt({
+        agentId: 'ai_ceo',
+        prompt: `Nueva directiva del Fundador: "${idea}". Resume tu plan ejecutivo de delegación, puntos críticos de seguridad/QA y criterio de aprobación final.`,
+      });
+    }
   },
 
   requestCeoReport: () => {
@@ -322,8 +570,8 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
       const prefs = rawPrefs
         ? (JSON.parse(rawPrefs) as { mode?: BridgeMode })
         : {};
-      // Always connect to Puente Real by default
-      if (prefs.mode !== 'simulation') {
+      // Only auto-connect to local Windows bridge if user explicitly enabled Real mode
+      if (prefs.mode === 'real') {
         get().setMode('real');
       }
     } catch {
