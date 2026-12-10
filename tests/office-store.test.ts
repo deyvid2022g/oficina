@@ -149,22 +149,4 @@ describe('Zustand Office Store (Fase 2)', () => {
     expect(useOfficeStore.getState().bridgeStatus.autoSprintEnabled).toBe(true);
   });
 
-  it('vincula una carpeta de Google Drive como espacio de trabajo y la adjunta al plan del AI CEO', () => {
-    const store = useOfficeStore.getState();
-    store.setDriveProjectFolder({
-      id: 'folder_drive_01',
-      name: 'App Cuaderno',
-      webViewLink: 'https://drive.google.com/drive/folders/folder_drive_01',
-    });
-
-    expect(useOfficeStore.getState().driveProjectFolder?.name).toBe('App Cuaderno');
-
-    useOfficeStore.getState().submitCeoIdea('Construir módulo de notas sincronizado en Drive');
-    const afterSubmit = useOfficeStore.getState();
-    expect(afterSubmit.activeDirective?.projectPath).toBe('Google Drive / App Cuaderno');
-
-    // Limpiar carpeta activa
-    useOfficeStore.getState().setDriveProjectFolder(null);
-    expect(useOfficeStore.getState().driveProjectFolder).toBeNull();
-  });
 });

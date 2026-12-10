@@ -2,6 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import type { AgentRole, RunnerProvider, RunnerStatus } from '../shared/index';
+import { AGENT_PROFILES } from '../shared/config/org-chart';
+import { formatLocalFileResult } from '../shared/workspace/ceo-plan';
+import {
+  laneForAgent,
+  laneRuleText,
+  parseWorkspaceActions,
+  stripWorkspaceActions,
+} from '../shared/workspace/file-policy';
+import { applyWorkspaceActions, inspectWorkspace } from '../src/lib/local-workspace';
 import type { BridgeConfig } from './config';
 import {
   resolveWindowsExecutable,
@@ -532,8 +541,12 @@ export class LocalCliRunner {
       if (cmdOutputs.length > 0) {
         extras.push(`Consola:\n${cmdOutputs.join('\n\n')}`);
       }
-      const finalSummary =
-        extras.length > 0 ? `${cleanReply}\n\n${extras.join('\n\n')}` : cleanReply;
+      const finalSummary = [
+        extras.length > 0 ? `${cleanReply}\n\n${extras.join('\n\n')}` : cleanReply,
+        formatLocalFileResult(writtenFiles.length, 0),
+      ]
+        .filter(Boolean)
+        .join('\n\n');
 
       this.callbacks.onStatus(agentId, 'done', finalSummary.slice(0, 120));
       this.callbacks.onLog(agentId, 'success', 'ollama', finalSummary);
@@ -550,6 +563,7 @@ export class LocalCliRunner {
   private async dispatchViaFreeLlmApi(
     agentId: AgentRole,
     prompt: string,
+    workspaceCwd: string = process.cwd(),
   ): Promise<void> {
     const rawBase = (
       this.config.freellmapiBaseUrl ||
@@ -592,14 +606,26 @@ export class LocalCliRunner {
           messages: [
             {
               role: 'system',
-              content: `Eres el agente ${agentId} en LegoAgent Corp. Responde en español claro y accionable.`,
+              content: [
+                `Eres el agente ${agentId} en LegoAgent Corp. Responde en español, breve y concreto.`,
+                laneRuleText(
+                  laneForAgent(
+                    agentId,
+                    AGENT_PROFILES[agentId as keyof typeof AGENT_PROFILES]?.departmentId ??
+                      'docs_ops',
+                  ),
+                ),
+                'Si creas o editas un archivo usa ===FILE: ruta/relativa=== luego el contenido y ===END_FILE===.',
+                'Si borras un archivo usa ===DELETE: ruta/relativa===.',
+                'No afirmes carpetas ni archivos que no estén en esos bloques.',
+              ].join('\n'),
             },
             { role: 'user', content: prompt },
           ],
           temperature: 0.4,
-          max_tokens: 700,
+          max_tokens: 8000,
         }),
-        signal: AbortSignal.timeout(25_000),
+        signal: AbortSignal.timeout(120_000),
       });
 
       if (!res.ok) {
@@ -614,13 +640,32 @@ export class LocalCliRunner {
         choices?: Array<{ message?: { content?: string } }>;
       };
       const reply = data.choices?.[0]?.message?.content?.trim() || '';
+      const profile = AGENT_PROFILES[agentId as keyof typeof AGENT_PROFILES];
+      const lane = laneForAgent(agentId, profile?.departmentId ?? 'docs_ops');
+      const inspected = inspectWorkspace(workspaceCwd);
+      const applied = inspected.ok
+        ? applyWorkspaceActions(inspected.root, lane, parseWorkspaceActions(reply))
+        : { written: [], deleted: [], skipped: [] };
+      const spoken = stripWorkspaceActions(reply);
+      const short = spoken.length > 500 ? `${spoken.slice(0, 500)}…` : spoken;
+      const marker = formatLocalFileResult(applied.written.length, applied.deleted.length);
+      const fileNote = [
+        applied.written.length > 0 ? `Escribió: ${applied.written.join(', ')}` : '',
+        applied.deleted.length > 0 ? `Borró: ${applied.deleted.join(', ')}` : '',
+        applied.skipped.length > 0
+          ? `No aplicado: ${applied.skipped.map((item) => `${item.path} (${item.reason})`).join('; ')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
       const routedVia = res.headers.get('x-routed-via');
-      const finalSummary = routedVia
-        ? `${reply}\n\n[FreeLLMAPI · vía ${routedVia}]`
-        : reply || 'FreeLLMAPI completó la solicitud.';
+      const visible = [short, fileNote, marker, routedVia ? `[FreeLLMAPI · vía ${routedVia}]` : '']
+        .filter(Boolean)
+        .join('\n\n');
+      const finalSummary = [reply, marker].filter(Boolean).join('\n\n');
 
       this.callbacks.onStatus(agentId, 'done', 'Completado vía FreeLLMAPI.');
-      this.callbacks.onLog(agentId, 'success', 'freellmapi', finalSummary);
+      this.callbacks.onLog(agentId, 'success', 'freellmapi', visible || 'FreeLLMAPI completó la solicitud.');
       this.callbacks.onComplete?.(agentId, true, finalSummary);
     } catch (err) {
       const detail = err instanceof Error ? err.message : 'Error de conexión';
@@ -639,7 +684,7 @@ export class LocalCliRunner {
   ): Promise<void> {
     if (provider === 'freellmapi') {
       await this.stopAgent(agentId);
-      await this.dispatchViaFreeLlmApi(agentId, prompt);
+      await this.dispatchViaFreeLlmApi(agentId, prompt, workspaceCwd);
       return;
     }
 
@@ -679,24 +724,13 @@ export class LocalCliRunner {
     const resolved = resolveWindowsExecutable(binaryName, configuredPath);
 
     if (!resolved) {
-      this.callbacks.onStatus(
-        agentId,
-        'waiting_approval',
-        `CLI "${binaryName}" no encontrado en PATH ni en .env.local. Configúralo para ejecución real.`,
-      );
       this.callbacks.onLog(
         agentId,
         'warn',
         provider,
-        `No se encontró el ejecutable local "${binaryName}". Define ${
-          provider === 'cursor' ? 'CURSOR_CLI_PATH' : 'ANTIGRAVITY_CLI_PATH'
-        } en .env.local.`,
+        `${binaryName} no está en este equipo. Esta tarea sigue por FreeLLMAPI.`,
       );
-      this.callbacks.onComplete?.(
-        agentId,
-        false,
-        `CLI "${binaryName}" no encontrado.`,
-      );
+      await this.dispatchViaFreeLlmApi(agentId, prompt, workspaceCwd);
       return;
     }
 

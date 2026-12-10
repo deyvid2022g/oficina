@@ -27,13 +27,21 @@ import {
   type ServerToClientMessage,
   type SimulationScenarioId,
 } from '@shared/index';
+import { readAgentEngine, readWorkspacePath } from '@/lib/agent-engine-prefs';
+import { extractCeoPlan, readLocalFileResult } from '@shared/workspace/ceo-plan';
 import {
-  formatDriveProjectPath,
-  type DriveProjectFolder,
-} from '@/lib/drive-helpers';
+  buildCeoClosePrompt,
+  buildCeoPlanningPrompt,
+  buildReworkPrompt,
+  buildStagePrompt,
+  isBuildRole,
+  normalizeDeliveryPlan,
+  reviewSaysNo,
+  type DeliveryRole,
+} from '@shared/workspace/delivery-chain';
 import { formatFreeLlmReplyWithRoute } from '@/lib/freellmapi';
 
-export type ActivePanel = 'office' | 'kanban' | 'meetings' | 'org' | 'workspace';
+export type ActivePanel = 'office' | 'kanban' | 'meetings' | 'org';
 export type FloorFilter = 'all' | 0 | 1;
 export type CameraMode = 'orbit' | 'first_person' | 'second_person' | 'third_person';
 
@@ -57,7 +65,6 @@ export interface OfficeStoreState {
   cameraMode: CameraMode;
   nearbyAgentId: AgentRole | null;
   selectedAgentId: AgentRole | null;
-  driveProjectFolder: DriveProjectFolder | null;
   wsConnectionState: 'disconnected' | 'connecting' | 'connected' | 'error';
   wsError: string | null;
   freeLlmStatus: {
@@ -74,7 +81,6 @@ export interface OfficeStoreState {
   setCameraMode: (mode: CameraMode) => void;
   setNearbyAgentId: (agentId: AgentRole | null) => void;
   selectAgent: (agentId: AgentRole | null) => void;
-  setDriveProjectFolder: (folder: DriveProjectFolder | null) => void;
   stepSimulation: (steps?: number) => void;
   togglePlay: () => void;
   toggleAutoSprint: () => void;
@@ -102,6 +108,11 @@ export interface OfficeStoreState {
     prompt: string;
     taskId?: string;
   }) => Promise<void>;
+  runWorkspaceTurn: (payload: {
+    agentId: AgentRole;
+    prompt: string;
+  }) => Promise<WorkspaceTurnResult>;
+  runFounderDelivery: (idea: string) => Promise<void>;
   startMeeting: (
     topic: string,
     participantIds: AgentRole[],
@@ -135,6 +146,18 @@ const PREFS_STORAGE_KEY = 'legoagent.prefs.v1';
 const SIM_STORAGE_KEY = 'legoagent.sim.v1';
 
 const localEngine = new SimulationEngine({ seed: 42 });
+let deliveryRunning = false;
+
+interface WorkspaceTurnResult {
+  ok: boolean;
+  summary: string;
+  written: number;
+  deleted: number;
+}
+
+function emptyTurn(summary = ''): WorkspaceTurnResult {
+  return { ok: false, summary, written: 0, deleted: 0 };
+}
 let activeSocket: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let desiredMode: BridgeMode = 'simulation';
@@ -203,7 +226,6 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
   cameraMode: 'orbit',
   nearbyAgentId: null,
   selectedAgentId: null,
-  driveProjectFolder: null,
   wsConnectionState: 'disconnected',
   wsError: null,
   freeLlmStatus: null,
@@ -214,23 +236,6 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
   setCameraMode: (cameraMode) => set({ cameraMode }),
   setNearbyAgentId: (nearbyAgentId) => set({ nearbyAgentId }),
   selectAgent: (selectedAgentId) => set({ selectedAgentId }),
-  setDriveProjectFolder: (driveProjectFolder) => {
-    set({ driveProjectFolder });
-    if (typeof window !== 'undefined') {
-      try {
-        if (driveProjectFolder) {
-          window.localStorage.setItem(
-            'legoagent.driveFolder',
-            JSON.stringify(driveProjectFolder),
-          );
-        } else {
-          window.localStorage.removeItem('legoagent.driveFolder');
-        }
-      } catch {
-        // Ignore storage issues
-      }
-    }
-  },
 
   stepSimulation: (steps = 1) => {
     dispatchToActiveTransport(get, {
@@ -393,11 +398,6 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
     if (preState.activeDirective) {
       contextParts.push(`Directiva activa del CEO: "${preState.activeDirective.idea}".`);
     }
-    if (preState.driveProjectFolder) {
-      contextParts.push(
-        `Carpeta de Google Drive vinculada: "${preState.driveProjectFolder.name}".`,
-      );
-    }
 
     set((prev) => ({
       freeLlmLoadingAgents: { ...prev.freeLlmLoadingAgents, [agentId]: true },
@@ -500,10 +500,7 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
   },
 
   submitCeoIdea: (idea, projectPath, provider) => {
-    const resolvedPath =
-      projectPath?.trim() ||
-      formatDriveProjectPath(get().driveProjectFolder) ||
-      undefined;
+    const resolvedPath = projectPath?.trim() || undefined;
     dispatchToActiveTransport(get, {
       type: 'ceo.directive',
       payload: {
@@ -516,6 +513,7 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
     // When FreeLLMAPI is selected in web mode, also fetch a real strategic brief from AI CEO
     if (
       provider === 'freellmapi' &&
+      !resolvedPath &&
       !(
         get().bridgeStatus.mode === 'real' &&
         activeSocket &&
@@ -526,6 +524,256 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
         agentId: 'ai_ceo',
         prompt: `Nueva directiva del Fundador: "${idea}". Resume tu plan ejecutivo de delegación, puntos críticos de seguridad/QA y criterio de aprobación final.`,
       });
+    }
+  },
+
+  runWorkspaceTurn: async ({ agentId, prompt }) => {
+    const cleanPrompt = prompt.trim();
+    const workspacePath = readWorkspacePath();
+    if (!cleanPrompt || !workspacePath) return emptyTurn();
+
+    const profile = get().profiles[agentId];
+    if (!profile) return emptyTurn();
+    const engine = readAgentEngine(agentId, profile.departmentId);
+
+    set((prev) => ({
+      freeLlmLoadingAgents: { ...prev.freeLlmLoadingAgents, [agentId]: true },
+    }));
+
+    const publish = () => {
+      const snap = localEngine.getSnapshot();
+      persistLocalSnapshot(snap);
+      const real =
+        get().bridgeStatus.mode === 'real' &&
+        activeSocket !== null &&
+        activeSocket.readyState === WebSocket.OPEN;
+      if (real) {
+        set((prev) => ({
+          recentLogs: snap.recentLogs,
+          agents: {
+            ...prev.agents,
+            ...(snap.agents[agentId] ? { [agentId]: snap.agents[agentId] } : {}),
+          },
+        }));
+        return;
+      }
+      set(applySnapshotToState(snap));
+    };
+
+    localEngine.recordExternalLog(
+      agentId,
+      'info',
+      'system',
+      `Fundador -> ${profile.displayName}: ${cleanPrompt}`,
+    );
+    localEngine.setAgentRealStatus(
+      agentId,
+      'working',
+      `Trabajando en la carpeta local (${engine.provider})...`,
+    );
+    publish();
+
+    try {
+      const res = await fetch('/api/workspace', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workspacePath,
+          agentId,
+          displayName: profile.displayName,
+          title: profile.title,
+          departmentId: profile.departmentId,
+          soulMarkdown: profile.soulMarkdown,
+          provider: engine.provider,
+          model: engine.model,
+          prompt: cleanPrompt,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        summary?: string;
+        error?: string;
+        filesWritten?: string[];
+        filesDeleted?: string[];
+      };
+      const summary =
+        data.summary ||
+        data.error ||
+        'No hubo respuesta del trabajo local.';
+      const counted = readLocalFileResult(summary);
+      const written = data.filesWritten?.length ?? counted?.written ?? 0;
+      const deleted = data.filesDeleted?.length ?? counted?.deleted ?? 0;
+      localEngine.recordExternalLog(
+        agentId,
+        data.ok ? 'success' : 'warn',
+        engine.provider,
+        summary,
+      );
+      localEngine.setAgentRealStatus(
+        agentId,
+        data.ok ? 'done' : 'error',
+        data.ok
+          ? `Terminó en la carpeta (${engine.provider})`
+          : `No pudo trabajar en la carpeta (${engine.provider})`,
+      );
+      publish();
+      return { ok: Boolean(data.ok), summary, written, deleted };
+    } catch {
+      const summary =
+        'No se pudo contactar el trabajo local. Revisa que la oficina siga abierta en este equipo.';
+      localEngine.recordExternalLog(agentId, 'warn', engine.provider, summary);
+      localEngine.setAgentRealStatus(agentId, 'error', 'Error de red en el trabajo local');
+      publish();
+      return emptyTurn(summary);
+    } finally {
+      set((prev) => ({
+        freeLlmLoadingAgents: { ...prev.freeLlmLoadingAgents, [agentId]: false },
+      }));
+    }
+  },
+
+  runFounderDelivery: async (idea) => {
+    const clean = idea.trim();
+    const workspace = readWorkspacePath();
+    if (!clean || !workspace) return;
+    if (deliveryRunning) {
+      localEngine.recordExternalLog(
+        'ai_ceo',
+        'warn',
+        'system',
+        'Ya hay una entrega en curso. Espera a que diseño, desarrollo y las revisiones terminen.',
+      );
+      const snap = localEngine.getSnapshot();
+      persistLocalSnapshot(snap);
+      set(applySnapshotToState(snap));
+      return;
+    }
+    deliveryRunning = true;
+
+    const publish = () => {
+      const snap = localEngine.getSnapshot();
+      persistLocalSnapshot(snap);
+      const real =
+        get().bridgeStatus.mode === 'real' &&
+        activeSocket !== null &&
+        activeSocket.readyState === WebSocket.OPEN;
+      if (!real) {
+        set(applySnapshotToState(snap));
+        return;
+      }
+      set((prev) => ({
+        tasks: snap.tasks,
+        activeDirective: snap.activeDirective,
+        recentLogs: snap.recentLogs,
+      }));
+    };
+
+    const externalCli = (agentId: AgentRole) => {
+      const profile = get().profiles[agentId];
+      if (!profile) return false;
+      const provider = readAgentEngine(agentId, profile.departmentId).provider;
+      return provider === 'cursor' || provider === 'antigravity';
+    };
+
+    try {
+      localEngine.handleClientMessage({
+        type: 'ceo.directive',
+        payload: { idea: clean, projectPath: workspace },
+      });
+      publish();
+
+      const ceoTurn = await get().runWorkspaceTurn({
+        agentId: 'ai_ceo',
+        prompt: buildCeoPlanningPrompt(clean),
+      });
+      if (!ceoTurn.ok) {
+        localEngine.recordExternalLog(
+          'ai_ceo',
+          'warn',
+          'system',
+          'El plan no salió. La cadena no siguió.',
+        );
+        publish();
+        return;
+      }
+
+      const plan = normalizeDeliveryPlan(clean, extractCeoPlan(ceoTurn.summary));
+      const created = localEngine.applyAiCeoPlan({
+        summary: plan.summary,
+        projectPath: workspace,
+        tasks: plan.tasks.map((task) => ({
+          title: task.title,
+          description: task.description,
+          assigneeId: task.assigneeId as AgentRole,
+          priority: task.priority === 'critical' ? 'critical' : 'high',
+        })),
+      });
+      localEngine.recordExternalLog(
+        'ai_ceo',
+        'success',
+        'system',
+        'Plan listo. Pasa a diseño, luego a desarrollo, seguridad y QA.',
+      );
+      publish();
+
+      const taskByRole = new Map(created.map((task) => [task.assigneeId, task]));
+      let developerFixes = 0;
+
+      for (const task of plan.tasks) {
+        const role = task.assigneeId as DeliveryRole;
+        const kanbanTask = taskByRole.get(role);
+        if (kanbanTask && kanbanTask.column !== 'IN_PROGRESS') {
+          localEngine.moveTask(kanbanTask.id, 'IN_PROGRESS');
+          publish();
+        }
+
+        let turn = await get().runWorkspaceTurn({
+          agentId: role,
+          prompt: buildStagePrompt({
+            role,
+            idea: clean,
+            summary: plan.summary ?? clean,
+            description: task.description,
+          }),
+        });
+        if (isBuildRole(role) && turn.ok && turn.written === 0 && !externalCli(role)) {
+          turn = await get().runWorkspaceTurn({
+            agentId: role,
+            prompt: buildStagePrompt({
+              role,
+              idea: clean,
+              summary: plan.summary ?? clean,
+              description: task.description,
+              retry: true,
+            }),
+          });
+        }
+
+        if (
+          !isBuildRole(role) &&
+          reviewSaysNo(turn.summary) &&
+          developerFixes < 1
+        ) {
+          developerFixes += 1;
+          await get().runWorkspaceTurn({
+            agentId: 'developer',
+            prompt: buildReworkPrompt(clean, plan.summary ?? clean, turn.summary),
+          });
+        }
+
+        if (kanbanTask) {
+          localEngine.moveTask(kanbanTask.id, 'DONE');
+          publish();
+        }
+      }
+
+      await get().runWorkspaceTurn({
+        agentId: 'ai_ceo',
+        prompt: buildCeoClosePrompt(clean, plan.summary ?? clean),
+      });
+      publish();
+    } finally {
+      deliveryRunning = false;
     }
   },
 

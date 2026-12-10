@@ -6,9 +6,15 @@ import {
   SimulationEngine,
   parseClientMessage,
   serializeWsMessage,
+  type AgentRole,
   type BridgeHealthResponse,
   type ServerToClientMessage,
 } from '../shared/index';
+import { extractCeoPlan } from '../shared/workspace/ceo-plan';
+import {
+  buildCeoPlanningPrompt,
+  normalizeDeliveryPlan,
+} from '../shared/workspace/delivery-chain';
 import { resolveBridgeConfig } from './config';
 import { AutonomousCeoOrchestrator } from './autonomous-ceo';
 import { LocalCliRunner } from './cli-runner';
@@ -206,16 +212,13 @@ wss.on('connection', (socket) => {
           provider: parsed.payload.provider,
           enabled: true,
         });
-        autonomousCeo.markCeoReviewStarted(resolvedProjectCwd);
+        autonomousCeo.markCeoReviewStarted(resolvedProjectCwd, parsed.payload.idea);
 
         const planFilePath = path.join(process.cwd(), '.legoagent-plan.json');
         const ceoPrompt = [
-          `Eres el AI CEO de LegoAgent Corp. Analiza el proyecto real en: ${resolvedProjectCwd}`,
-          `Objetivo del fundador: ${parsed.payload.idea}`,
-          `IMPORTANTE: NO copies el texto del fundador como título ni descripción de las tareas.`,
-          `Piensa por ti mismo tras inspeccionar el proyecto y diseña entre 4 y 7 tareas técnicas y de negocio concretas y accionables orientadas a generar ingresos y escalar.`,
-          `Guarda el plan en JSON válido en "${planFilePath}" (o haz POST a http://${config.host}:${config.httpPort}/api/ceo/plan) con formato:`,
-          `{"summary":"Resumen ejecutivo corto","projectPath":"${resolvedProjectCwd.replace(/\\/g, '\\\\')}","tasks":[{"title":"Título concreto","description":"Entregable y criterio de aceptación técnico/comercial","assigneeId":"developer|tech_lead|product_manager|content_strategist|copywriter|designer|security_auditor|qa_engineer|doc_engineer","priority":"critical|high|medium"}]}`,
+          buildCeoPlanningPrompt(parsed.payload.idea),
+          `Proyecto: ${resolvedProjectCwd}`,
+          `Guarda el mismo JSON en "${planFilePath}" o haz POST a http://${config.host}:${config.httpPort}/api/ceo/plan.`,
         ].join('\n');
 
         await cliRunner.dispatchTask(
@@ -348,10 +351,7 @@ const httpServer = http.createServer((req, res) => {
     });
     req.on('end', () => {
       try {
-        const payload = JSON.parse(body) as Parameters<
-          SimulationEngine['applyAiCeoPlan']
-        >[0];
-        const created = engine.applyAiCeoPlan(payload);
+        const created = engine.applyAiCeoPlan(planPayloadFromCeo(body));
         if (created.length === 0) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(
@@ -421,13 +421,31 @@ const httpServer = http.createServer((req, res) => {
 
 // Ingest real AI-generated Kanban plans dropped into .legoagent-plan.json
 const PLAN_STAGING_PATH = path.join(process.cwd(), '.legoagent-plan.json');
+function planPayloadFromCeo(raw: string): Parameters<SimulationEngine['applyAiCeoPlan']>[0] {
+  const payload = JSON.parse(raw) as Parameters<SimulationEngine['applyAiCeoPlan']>[0];
+  const idea = autonomousCeo.peekDeliveryIdea();
+  if (!idea) return payload;
+  const plan = normalizeDeliveryPlan(idea, extractCeoPlan(raw));
+  return {
+    summary: plan.summary,
+    projectPath:
+      typeof payload.projectPath === 'string' && payload.projectPath.trim()
+        ? payload.projectPath
+        : autonomousCeo.getStatus().projectPath,
+    tasks: plan.tasks.map((task) => ({
+      title: task.title,
+      description: task.description,
+      assigneeId: task.assigneeId as AgentRole,
+      priority: task.priority === 'critical' ? 'critical' : 'high',
+    })),
+  };
+}
+
 function ingestStagedAiPlan(): boolean {
   if (!fs.existsSync(PLAN_STAGING_PATH)) return false;
   try {
     const raw = fs.readFileSync(PLAN_STAGING_PATH, 'utf8');
-    const payload = JSON.parse(raw) as Parameters<
-      SimulationEngine['applyAiCeoPlan']
-    >[0];
+    const payload = planPayloadFromCeo(raw);
     const created = engine.applyAiCeoPlan(payload);
     fs.unlinkSync(PLAN_STAGING_PATH);
     if (created.length > 0) {
@@ -453,6 +471,8 @@ const autonomousCeo = new AutonomousCeoOrchestrator(engine, cliRunner, {
     host: config.host,
     httpPort: config.httpPort,
     planStagingPath: PLAN_STAGING_PATH,
+    defaultProvider: config.freellmapiApiKey ? 'freellmapi' : 'ollama',
+    freellmapiReady: Boolean(config.freellmapiApiKey),
   },
   broadcast,
   buildLiveSnapshot,

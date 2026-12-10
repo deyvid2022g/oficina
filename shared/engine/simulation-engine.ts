@@ -342,6 +342,7 @@ export class SimulationEngine {
     if (Array.isArray(snapshot.recentLogs)) {
       this.recentLogs = snapshot.recentLogs.map((l) => ({ ...l }));
     }
+    this.raiseIdCounterFromSnapshot();
     this.emit({ type: 'snapshot', payload: this.getSnapshot() });
   }
 
@@ -3077,6 +3078,28 @@ export class SimulationEngine {
   private nextId(prefix: string): string {
     this.idCounter += 1;
     return `${prefix}_${this.idCounter}`;
+  }
+
+  private raiseIdCounterFromSnapshot(): void {
+    const ids = [
+      ...Object.keys(this.profiles),
+      ...Object.keys(this.agents),
+      ...this.tasks.map((task) => task.id),
+      ...this.meetings.map((meeting) => meeting.id),
+      ...this.escalations.map((escalation) => escalation.id),
+      ...this.recentLogs.map((entry) => entry.id),
+      this.latestReport?.id,
+      this.activeDirective?.id,
+    ];
+    for (const id of ids) {
+      if (!id) continue;
+      const match = /_(\d+)$/.exec(id);
+      if (!match) continue;
+      const value = Number(match[1]);
+      if (Number.isFinite(value) && value > this.idCounter) {
+        this.idCounter = value;
+      }
+    }
   }
 
   private emit(event: ServerToClientMessage): void {

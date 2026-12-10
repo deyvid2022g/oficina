@@ -8,11 +8,20 @@ import type {
   SimulationEngine,
 } from '../shared/index';
 import type { LocalCliRunner } from './cli-runner';
+import { defaultEngineForAgent } from '../shared/config/agent-engines';
+import {
+  extractCeoPlan,
+  readLocalFileResult,
+  shouldAdvanceBuildTask,
+} from '../shared/workspace/ceo-plan';
+import { normalizeDeliveryPlan } from '../shared/workspace/delivery-chain';
 
 export interface AutonomousCeoConfig {
   host: string;
   httpPort: number;
   planStagingPath: string;
+  defaultProvider?: Exclude<RunnerProvider, 'simulation'>;
+  freellmapiReady?: boolean;
   cycleCooldownMs?: number;
   taskCooldownMs?: number;
   errorBackoffMs?: number;
@@ -41,13 +50,15 @@ const COLUMN_PRIORITY: Record<KanbanTask['column'], number> = {
 export class AutonomousCeoOrchestrator {
   private enabled = true;
   private projectPath: string;
-  private provider: Exclude<RunnerProvider, 'simulation'> =
-    (process.env.DEFAULT_PROVIDER as Exclude<RunnerProvider, 'simulation'>) ||
-    'ollama';
+  private provider: Exclude<RunnerProvider, 'simulation'>;
+  private readonly freellmapiReady: boolean;
+  private failStreak = 0;
+  private ollamaFallbackAnnounced = false;
   private cycleCount = 0;
   private activeTasks = new Map<AgentRole, string>();
   private inCeoReview = false;
   private inCeoReviewStartedAt = 0;
+  private pendingDeliveryIdea: string | null = null;
   private nextActionAt = 0;
   private pulseTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -79,6 +90,19 @@ export class AutonomousCeoOrchestrator {
     this.errorBackoffMs =
       deps.config.errorBackoffMs ??
       Number(process.env.CEO_ERROR_BACKOFF_MS || 30_000);
+    const explicit = process.env.DEFAULT_PROVIDER;
+    const allowed = new Set([
+      'freellmapi',
+      'ollama',
+      'cursor',
+      'antigravity',
+      'both',
+    ]);
+    this.provider =
+      explicit && allowed.has(explicit)
+        ? (explicit as Exclude<RunnerProvider, 'simulation'>)
+        : (deps.config.defaultProvider ?? 'freellmapi');
+    this.freellmapiReady = deps.config.freellmapiReady ?? true;
 
     const savedProject = engine.getSnapshot().activeDirective?.projectPath;
     this.projectPath =
@@ -139,17 +163,23 @@ export class AutonomousCeoOrchestrator {
     };
   }
 
-  public markCeoReviewStarted(projectPath?: string): void {
+  public markCeoReviewStarted(projectPath?: string, idea?: string): void {
     if (projectPath && fs.existsSync(projectPath)) {
       this.projectPath = path.resolve(projectPath);
     }
     this.inCeoReview = true;
     this.inCeoReviewStartedAt = Date.now();
+    this.pendingDeliveryIdea = idea?.trim() || null;
+  }
+
+  public peekDeliveryIdea(): string | null {
+    return this.pendingDeliveryIdea;
   }
 
   public markPlanReceived(): void {
     this.inCeoReview = false;
     this.inCeoReviewStartedAt = 0;
+    this.pendingDeliveryIdea = null;
     this.nextActionAt = Date.now() + 1_500;
   }
 
@@ -162,91 +192,27 @@ export class AutonomousCeoOrchestrator {
     if (this.inCeoReview && agentId === 'ai_ceo') {
       this.inCeoReview = false;
 
+      const deliveryIdea = this.pendingDeliveryIdea;
       // Immediately ingest any .legoagent-plan.json dropped by the AI CEO
       let ingested = this.deps.ingestStagedAiPlan();
 
-      // If Ollama/AI CEO included the JSON plan inline in its reply, extract & apply it automatically
-      if (ok && !ingested && summary.includes('"tasks"')) {
-        const jsonMatch = summary.match(/\{[\s\S]*"tasks"\s*:\s*\[[\s\S]*\][\s\S]*\}/);
-        if (jsonMatch) {
-          try {
-            const parsed = JSON.parse(jsonMatch[0]) as {
-              summary?: string;
-              projectPath?: string;
-              tasks?: Array<{
-                title?: string;
-                description?: string;
-                assigneeId?: string;
-                priority?: string;
-              }>;
-            };
-            const roleMap: Record<string, AgentRole> = {
-              'ai ceo': 'ai_ceo',
-              'product manager': 'product_manager',
-              'tech lead': 'tech_lead',
-              developer: 'developer',
-              'code reviewer': 'code_reviewer',
-              'qa engineer': 'qa_engineer',
-              'security auditor': 'security_auditor',
-              'content strategist': 'content_strategist',
-              designer: 'designer',
-              copywriter: 'copywriter',
-              'doc engineer': 'doc_engineer',
-              'release manager': 'release_manager',
-            };
-            const normalizedTasks = (parsed.tasks ?? [])
-              .filter((t) => t.title && t.description)
-              .map((t) => {
-                const rawRole = String(t.assigneeId ?? 'developer')
-                  .trim()
-                  .toLowerCase();
-                const mappedRole =
-                  roleMap[rawRole] ?? (rawRole.replace(/\s+/g, '_') as AgentRole);
-                const rawPrio = String(t.priority ?? 'high')
-                  .trim()
-                  .toLowerCase();
-                const mappedPrio = (
-                  ['low', 'medium', 'high', 'critical'].includes(rawPrio)
-                    ? rawPrio
-                    : 'high'
-                ) as KanbanTask['priority'];
-                return {
-                  title: String(t.title),
-                  description: String(t.description),
-                  assigneeId: mappedRole,
-                  priority: mappedPrio,
-                };
-              });
-
-            if (normalizedTasks.length > 0) {
-              const created = this.engine.applyAiCeoPlan({
-                summary: parsed.summary,
-                projectPath: parsed.projectPath ?? this.projectPath,
-                tasks: normalizedTasks,
-              });
-              if (created.length > 0) {
-                this.deps.schedulePersist();
-                this.deps.broadcast({
-                  type: 'snapshot',
-                  payload: this.deps.buildLiveSnapshot(),
-                });
-                ingested = true;
-              }
-            }
-          } catch {
-            // Ignore malformed inline JSON
-          }
-        }
+      if (ok && !ingested) {
+        ingested = deliveryIdea
+          ? this.ingestDelivery(deliveryIdea, summary)
+          : this.ingestPlan(summary);
       }
+      this.pendingDeliveryIdea = null;
 
+      if (ok) this.failStreak = 0;
+      else this.noteProviderFailure(summary);
       this.emitLog(
         'ai_ceo',
         ok ? 'success' : 'warn',
         ok
           ? ingested
             ? `Plan de Sprint #${this.cycleCount} cargado en el Kanban. Delegando tareas al equipo.`
-            : `Revisión estratégica #${this.cycleCount} completada (sin nuevo plan JSON).`
-          : `Revisión #${this.cycleCount} con incidencia. Reintentando en breve.`,
+            : `Revisión estratégica #${this.cycleCount} sin plan JSON. No cerré tareas ni inventé archivos.`
+          : `Revisión #${this.cycleCount} con incidencia.`,
       );
       this.nextActionAt =
         Date.now() + (ok && ingested ? this.taskCooldownMs : this.cycleCooldownMs);
@@ -259,8 +225,31 @@ export class AutonomousCeoOrchestrator {
       this.activeTasks.delete(agentId);
 
       if (ok) {
+        this.failStreak = 0;
+        const planIngested = this.ingestPlan(summary);
         const snap = this.engine.getSnapshot();
         const task = snap.tasks.find((t) => t.id === completedTaskId);
+        const fileResult = readLocalFileResult(summary);
+        const filesTouched = fileResult
+          ? fileResult.written + fileResult.deleted
+          : null;
+        if (
+          task &&
+          task.column !== 'DONE' &&
+          !shouldAdvanceBuildTask({
+            column: task.column,
+            filesTouched,
+            planIngested,
+          })
+        ) {
+          this.emitLog(
+            agentId,
+            'warn',
+            `La respuesta no modificó la carpeta. "${task.title}" sigue abierta.`,
+          );
+          this.nextActionAt = Date.now() + 180_000;
+          return;
+        }
         if (task && task.column !== 'DONE') {
           const nextColMap: Record<KanbanTask['column'], KanbanTask['column']> = {
             TODO: 'IN_PROGRESS',
@@ -288,6 +277,7 @@ export class AutonomousCeoOrchestrator {
         );
         this.nextActionAt = Date.now() + this.taskCooldownMs;
       } else {
+        this.noteProviderFailure(summary);
         this.emitLog(
           agentId,
           'error',
@@ -296,6 +286,104 @@ export class AutonomousCeoOrchestrator {
         this.nextActionAt = Date.now() + this.errorBackoffMs;
       }
     }
+  }
+
+  private providerFor(agentId: AgentRole): Exclude<RunnerProvider, 'simulation'> {
+    const profile = this.engine.getSnapshot().profiles[agentId];
+    return defaultEngineForAgent(agentId, profile?.departmentId).provider;
+  }
+
+  private noteProviderFailure(summary: string): void {
+    this.failStreak += 1;
+    if (
+      !this.ollamaFallbackAnnounced &&
+      this.freellmapiReady &&
+      summary.includes('Ollama no responde')
+    ) {
+      this.provider = 'freellmapi';
+      this.ollamaFallbackAnnounced = true;
+      this.emitLog(
+        'ai_ceo',
+        'warn',
+        'Ollama no está abierto en este equipo. Dejo de llamarlo. El trabajo local sigue por FreeLLMAPI.',
+      );
+    }
+    if (this.failStreak >= 3) {
+      this.enabled = false;
+      this.emitLog(
+        'ai_ceo',
+        'warn',
+        'Pausé las rondas automáticas tras 3 fallos seguidos. El chat deja de reintentar. Una orden nueva vuelve a activar al equipo.',
+      );
+    }
+  }
+
+  private ingestPlan(summary: string): boolean {
+    const parsed = extractCeoPlan(summary);
+    if (!parsed) return false;
+    const roleMap: Record<string, AgentRole> = {
+      'ai ceo': 'ai_ceo',
+      'product manager': 'product_manager',
+      'tech lead': 'tech_lead',
+      developer: 'developer',
+      'code reviewer': 'code_reviewer',
+      'qa engineer': 'qa_engineer',
+      'security auditor': 'security_auditor',
+      'content strategist': 'content_strategist',
+      designer: 'designer',
+      copywriter: 'copywriter',
+      'doc engineer': 'doc_engineer',
+      'release manager': 'release_manager',
+    };
+    const tasks = parsed.tasks.map((task) => {
+      const rawRole = String(task.assigneeId ?? 'developer')
+        .trim()
+        .toLowerCase();
+      const mappedRole = roleMap[rawRole] ?? (rawRole.replace(/\s+/g, '_') as AgentRole);
+      const rawPrio = String(task.priority ?? 'high').trim().toLowerCase();
+      const mappedPrio = (
+        ['low', 'medium', 'high', 'critical'].includes(rawPrio) ? rawPrio : 'high'
+      ) as KanbanTask['priority'];
+      return {
+        title: task.title,
+        description: task.description,
+        assigneeId: mappedRole === 'ai_ceo' ? 'tech_lead' : mappedRole,
+        priority: mappedPrio,
+      };
+    });
+    const created = this.engine.applyAiCeoPlan({
+      summary: parsed.summary,
+      projectPath: parsed.projectPath ?? this.projectPath,
+      tasks,
+    });
+    if (created.length === 0) return false;
+    this.deps.schedulePersist();
+    this.deps.broadcast({
+      type: 'snapshot',
+      payload: this.deps.buildLiveSnapshot(),
+    });
+    return true;
+  }
+
+  private ingestDelivery(idea: string, summary: string): boolean {
+    const plan = normalizeDeliveryPlan(idea, extractCeoPlan(summary));
+    const created = this.engine.applyAiCeoPlan({
+      summary: plan.summary,
+      projectPath: plan.projectPath ?? this.projectPath,
+      tasks: plan.tasks.map((task) => ({
+        title: task.title,
+        description: task.description,
+        assigneeId: task.assigneeId as AgentRole,
+        priority: task.priority === 'critical' ? 'critical' : 'high',
+      })),
+    });
+    if (created.length === 0) return false;
+    this.deps.schedulePersist();
+    this.deps.broadcast({
+      type: 'snapshot',
+      payload: this.deps.buildLiveSnapshot(),
+    });
+    return true;
   }
 
   private getStageAgent(task: KanbanTask): AgentRole {
@@ -347,7 +435,7 @@ export class AutonomousCeoOrchestrator {
       this.maxParallelAgents - this.activeTasks.size,
     );
     if (availableSlots > 0) {
-      const nextBatch = this.pickNextPendingTasks(availableSlots);
+      const nextBatch = this.pickNextPendingTasks(1);
       if (nextBatch.length > 0) {
         await Promise.all(nextBatch.map((task) => this.dispatchRealTask(task)));
         return;
@@ -382,18 +470,20 @@ export class AutonomousCeoOrchestrator {
     }
 
     const stageInstruction =
-      task.column === 'SECURITY_REVIEW'
-        ? 'Audita seguridad, permisos, secretos y vulnerabilidades de este entregable. Si está limpio, aprueba para QA.'
-        : task.column === 'QA'
-          ? 'Valida pruebas, regresiones y edge cases de este entregable antes de pasarlo a DOCS.'
-          : task.column === 'DOCS'
-            ? 'Actualiza la documentación / changelog de este entregable para cerrarlo en DONE.'
-            : 'Implementa cambios reales y verificados y responde con un resumen breve.';
+      task.column === 'DOCS'
+        ? 'Actualiza solo documentación Markdown. Usa bloques ===FILE=== si escribes un archivo.'
+        : stageAgent === 'security_auditor'
+          ? 'Lee los archivos reales de la carpeta. Escribe solo .legoagent/seguridad.md. La primera línea es "veredicto: SI" o "veredicto: NO". No inventes otros archivos.'
+          : stageAgent === 'qa_engineer'
+            ? 'Lee la página real. Escribe solo .legoagent/qa.md. La primera línea es "veredicto: SI" o "veredicto: NO". No reemplaces la página.'
+            : stageAgent === 'ai_ceo'
+              ? 'No implementes esta tarea. Responde con un JSON {"summary","tasks":[{"title","description","assigneeId","priority"}]} para el equipo. assigneeId no puede ser ai_ceo. No digas que creaste carpetas o archivos.'
+              : 'Haz solo tu parte. Si escribes o borras, usa ===FILE: ruta=== contenido ===END_FILE=== o ===DELETE: ruta===. No afirmes un archivo que no esté en un bloque y no digas que moviste el Kanban.';
 
     const prompt = [
-      `Ejecuta esta tarea del tablero Kanban (${task.column}) en el proyecto: ${this.projectPath}`,
-      `Tarea: ${task.title}`,
-      `Detalles y criterios: ${task.description}`,
+      `Eres ${stageAgent}. Proyecto: ${this.projectPath}`,
+      `Tarea (${task.column}): ${task.title}`,
+      task.description,
       `Prioridad: ${task.priority.toUpperCase()}`,
       stageInstruction,
     ].join('\n');
@@ -406,7 +496,7 @@ export class AutonomousCeoOrchestrator {
 
     await this.cliRunner.dispatchTask(
       stageAgent,
-      this.provider,
+      this.providerFor(stageAgent),
       prompt,
       this.projectPath,
     );
@@ -430,11 +520,10 @@ export class AutonomousCeoOrchestrator {
       doneTasks
         ? `Tareas ya completadas recientemente (NO las repitas):\n${doneTasks}`
         : `No hay tareas completadas aún.`,
-      `Instrucciones:`,
-      `1. Revisa el estado real del proyecto, métricas, pagos, conversión, UX o deuda técnica.`,
-      `2. Define el siguiente sprint de 3 a 5 tareas NUEVAS, concretas y de alto impacto económico o técnico.`,
-      `3. Guarda el plan en JSON válido en "${this.deps.config.planStagingPath}" (o POST http://${this.deps.config.host}:${this.deps.config.httpPort}/api/ceo/plan) con formato:`,
-      `{"summary":"Objetivo estratégico del Sprint #${this.cycleCount}","projectPath":"${this.projectPath.replace(/\\/g, '\\\\')}","tasks":[{"title":"Título concreto","description":"Entregable medible orientado a ingresos, conversión o estabilidad","assigneeId":"developer|tech_lead|product_manager|content_strategist|copywriter|designer|security_auditor|qa_engineer|doc_engineer","priority":"critical|high|medium"}]}`,
+      `Responde solo con JSON, sin relato y sin decir que creaste archivos.`,
+      `No te asignes las tareas: assigneeId es del equipo, nunca ai_ceo.`,
+      `Formato:`,
+      `{"summary":"Objetivo del Sprint #${this.cycleCount}","projectPath":"${this.projectPath.replace(/\\/g, '\\\\')}","tasks":[{"title":"Título concreto","description":"Entregable medible","assigneeId":"developer|tech_lead|product_manager|content_strategist|copywriter|designer|security_auditor|qa_engineer|doc_engineer","priority":"critical|high|medium"}]}`,
     ].join('\n');
 
     this.emitLog(
@@ -445,7 +534,7 @@ export class AutonomousCeoOrchestrator {
 
     await this.cliRunner.dispatchTask(
       'ai_ceo',
-      this.provider,
+      this.providerFor('ai_ceo'),
       prompt,
       this.projectPath,
     );

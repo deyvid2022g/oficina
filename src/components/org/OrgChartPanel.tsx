@@ -1,28 +1,51 @@
 'use client';
 
-import { useState } from 'react';
-import { MessageSquare, Trash2, UserPlus } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { FolderOpen, MessageSquare, Trash2, UserPlus } from 'lucide-react';
 import {
   DEPARTMENT_LIST,
   STATE_PRIORITY,
   type DepartmentId,
 } from '@shared/index';
+import {
+  defaultModelForProvider,
+  engineUsageLabel,
+  modelPlaceholder,
+  type AgentEngineAssignment,
+  type LocalEngineProvider,
+} from '@shared/config/agent-engines';
+import {
+  readAgentEngine,
+  readWorkspacePath,
+  writeAgentEngine,
+  writeWorkspacePath,
+} from '@/lib/agent-engine-prefs';
 import { useOfficeStore } from '@/store/office-store';
 
 export function OrgChartPanel() {
   const profiles = useOfficeStore((s) => s.profiles);
   const agents = useOfficeStore((s) => s.agents);
+  const tasks = useOfficeStore((s) => s.tasks);
   const selectAgent = useOfficeStore((s) => s.selectAgent);
   const hireAgent = useOfficeStore((s) => s.hireAgent);
   const fireAgent = useOfficeStore((s) => s.fireAgent);
+  const runWorkspaceTurn = useOfficeStore((s) => s.runWorkspaceTurn);
+  const freeLlmLoadingAgents = useOfficeStore((s) => s.freeLlmLoadingAgents);
 
   const [displayName, setDisplayName] = useState('');
   const [title, setTitle] = useState('');
   const [departmentId, setDepartmentId] = useState<DepartmentId>('marketing');
   const [torsoColor, setTorsoColor] = useState('#FE8A18');
   const [soulMarkdown, setSoulMarkdown] = useState('');
+  const [workspacePath, setWorkspacePath] = useState('');
+  const [workspaceNote, setWorkspaceNote] = useState('');
+
+  useEffect(() => {
+    setWorkspacePath(readWorkspacePath());
+  }, []);
 
   const profileList = Object.values(profiles);
+  const someoneWorking = Object.values(freeLlmLoadingAgents).some(Boolean);
 
   const handleHire = (e: React.FormEvent) => {
     e.preventDefault();
@@ -39,8 +62,104 @@ export function OrgChartPanel() {
     setSoulMarkdown('');
   };
 
+  const connectWorkspace = async () => {
+    const folder = workspacePath.trim();
+    if (!folder) {
+      writeWorkspacePath('');
+      setWorkspaceNote('Sin carpeta. La empresa sigue en la oficina, sin tocar archivos.');
+      return;
+    }
+    setWorkspaceNote('Comprobando la carpeta en este equipo...');
+    try {
+      const res = await fetch(`/api/workspace?path=${encodeURIComponent(folder)}`);
+      const data = (await res.json()) as {
+        ok?: boolean;
+        path?: string;
+        entries?: string[];
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.path) {
+        setWorkspaceNote(data.error || 'No se pudo conectar esa carpeta.');
+        return;
+      }
+      writeWorkspacePath(data.path);
+      setWorkspacePath(data.path);
+      const preview = (data.entries ?? []).slice(0, 6).join(', ');
+      setWorkspaceNote(
+        preview
+          ? `Conectada. Los agentes trabajan solo aquí. Visto: ${preview}`
+          : 'Conectada. La carpeta está vacía y los agentes pueden crear archivos según su rol.',
+      );
+    } catch {
+      setWorkspaceNote('No se pudo comprobar la carpeta. La oficina tiene que estar abierta en este equipo.');
+    }
+  };
+
+  const workOnFolder = async () => {
+    if (!readWorkspacePath()) {
+      setWorkspaceNote('Primero conecta la carpeta de la empresa.');
+      return;
+    }
+    const open = tasks.filter((task) => task.column !== 'DONE');
+    const assigneeIds = [...new Set(open.map((task) => task.assigneeId))].slice(0, 4);
+    if (assigneeIds.length === 0) {
+      setWorkspaceNote('No hay tareas abiertas. Escribe una directiva al AI CEO o crea una tarea en Kanban.');
+      return;
+    }
+    setWorkspaceNote(`Poniendo a trabajar a ${assigneeIds.length} personaje(s) en la carpeta...`);
+    for (const agentId of assigneeIds) {
+      const mine = open.filter((task) => task.assigneeId === agentId).slice(0, 2);
+      const brief = mine
+        .map((task) => `${task.title}: ${task.description}`)
+        .join('\n');
+      await runWorkspaceTurn({
+        agentId,
+        prompt: `Trabaja estas tareas en la carpeta conectada, siguiendo tu rol:\n${brief}`,
+      });
+    }
+    setWorkspaceNote('El turno local terminó. Revisa la carpeta y el chat de cada personaje.');
+  };
+
   return (
     <div className="mx-auto max-w-[1400px] space-y-5 p-4">
+      <section className="rounded-xl border border-sky-500/30 bg-[#111A2C] p-4 shadow-lg">
+        <h2 className="flex items-center gap-2 text-sm font-bold tracking-tight text-white">
+          <FolderOpen className="h-4 w-4 text-sky-300" />
+          Carpeta de la empresa
+        </h2>
+        <p className="mt-1 text-xs leading-relaxed text-slate-400">
+          Conecta una carpeta de este equipo. Cada personaje escribe o borra solo lo que ya permite su rol: código para ingeniería, textos para marketing y docs, informes para dirección y seguridad.
+        </p>
+        <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+          <input
+            type="text"
+            aria-label="Carpeta local de la empresa"
+            value={workspacePath}
+            onChange={(e) => setWorkspacePath(e.target.value)}
+            placeholder="C:\proyectos\mi-app"
+            className="min-w-0 flex-1 rounded-lg border border-slate-700/80 bg-[#0B1220] px-3 py-1.5 font-mono text-xs text-white placeholder:text-slate-500 focus:border-sky-400/60 focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => void connectWorkspace()}
+            className="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-bold text-white transition hover:bg-sky-500"
+          >
+            Conectar carpeta
+          </button>
+          <button
+            type="button"
+            onClick={() => void workOnFolder()}
+            disabled={someoneWorking}
+            className="rounded-lg border border-amber-400/40 bg-amber-500/15 px-3.5 py-1.5 text-xs font-bold text-amber-100 transition hover:bg-amber-500/25 disabled:opacity-60"
+          >
+            {someoneWorking ? 'Trabajando...' : 'Poner a trabajar'}
+          </button>
+        </div>
+        {workspaceNote && (
+          <p className="mt-2 text-[11px] leading-relaxed text-slate-300">{workspaceNote}</p>
+        )}
+      </section>
+
       {/* HR Hire Agent Form */}
       <form
         onSubmit={handleHire}
@@ -174,6 +293,10 @@ export function OrgChartPanel() {
                       <p className="mt-0.5 text-[11px] text-slate-400">
                         {member.title}
                       </p>
+                      <AgentEngineControls
+                        role={member.id}
+                        departmentId={member.departmentId}
+                      />
                       <div className="mt-2.5 flex items-center justify-between gap-2">
                         <button
                           type="button"
@@ -203,6 +326,59 @@ export function OrgChartPanel() {
           );
         })}
       </div>
+    </div>
+  );
+}
+
+function AgentEngineControls({
+  role,
+  departmentId,
+}: {
+  role: string;
+  departmentId: DepartmentId;
+}) {
+  const [engine, setEngine] = useState<AgentEngineAssignment>(() =>
+    readAgentEngine(role, departmentId),
+  );
+
+  const changeProvider = (provider: LocalEngineProvider) => {
+    const next = writeAgentEngine(
+      role,
+      { provider, model: defaultModelForProvider(provider, role, departmentId) },
+      departmentId,
+    );
+    setEngine(next);
+  };
+
+  const changeModel = (model: string) => {
+    setEngine((prev) => ({ ...prev, model }));
+    writeAgentEngine(role, { model }, departmentId);
+  };
+
+  return (
+    <div className="mt-2 space-y-1.5">
+      <div className="flex flex-col gap-1.5 sm:flex-row">
+        <select
+          aria-label={`Motor de ${role}`}
+          value={engine.provider}
+          onChange={(e) => changeProvider(e.target.value as LocalEngineProvider)}
+          className="rounded-md border border-slate-700 bg-[#111A2C] px-2 py-1 text-[11px] font-semibold text-slate-200"
+        >
+          <option value="freellmapi">FreeLLMAPI</option>
+          <option value="ollama">Ollama</option>
+          <option value="cursor">Cursor</option>
+          <option value="antigravity">Antigravity</option>
+        </select>
+        <input
+          type="text"
+          aria-label={`Modelo de ${role}`}
+          value={engine.model}
+          onChange={(e) => changeModel(e.target.value)}
+          placeholder={modelPlaceholder(engine.provider)}
+          className="min-w-0 flex-1 rounded-md border border-slate-700 bg-[#111A2C] px-2 py-1 font-mono text-[11px] text-slate-200 placeholder:text-slate-500"
+        />
+      </div>
+      <p className="text-[10px] text-slate-500">{engineUsageLabel(engine.provider)}</p>
     </div>
   );
 }

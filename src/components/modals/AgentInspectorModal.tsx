@@ -16,8 +16,16 @@ import {
 import {
   DEPARTMENTS,
   type AgentLogEntry,
-  type RunnerProvider,
 } from '@shared/index';
+import {
+  defaultModelForProvider,
+  type LocalEngineProvider,
+} from '@shared/config/agent-engines';
+import {
+  readAgentEngine,
+  readWorkspacePath,
+  writeAgentEngine,
+} from '@/lib/agent-engine-prefs';
 import { useOfficeStore } from '@/store/office-store';
 
 function isTechnicalPlumbingLog(log: AgentLogEntry): boolean {
@@ -80,39 +88,43 @@ export function AgentInspectorModal() {
   const selectAgent = useOfficeStore((s) => s.selectAgent);
   const sendAgentCommand = useOfficeStore((s) => s.sendAgentCommand);
   const sendFreeLlmPrompt = useOfficeStore((s) => s.sendFreeLlmPrompt);
+  const runWorkspaceTurn = useOfficeStore((s) => s.runWorkspaceTurn);
   const freeLlmLoadingAgents = useOfficeStore((s) => s.freeLlmLoadingAgents);
 
   const [prompt, setPrompt] = useState('');
-  const [provider, setProvider] = useState<RunnerProvider>('freellmapi');
+  const [provider, setProvider] = useState<LocalEngineProvider>('freellmapi');
+  const [model, setModel] = useState('auto');
   const [showTechLogs, setShowTechLogs] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    try {
-      const savedProv = window.localStorage.getItem('legoagent.provider') as
-        | RunnerProvider
-        | null;
-      if (
-        savedProv === 'freellmapi' ||
-        savedProv === 'ollama' ||
-        savedProv === 'antigravity' ||
-        savedProv === 'cursor' ||
-        savedProv === 'both'
-      ) {
-        setProvider(savedProv);
-      }
-    } catch {
-      // Ignore storage access issues
-    }
+    if (!selectedAgentId) return;
+    const profile = useOfficeStore.getState().profiles[selectedAgentId];
+    const saved = readAgentEngine(selectedAgentId, profile?.departmentId);
+    setProvider(saved.provider);
+    setModel(saved.model);
   }, [selectedAgentId]);
 
-  const updateProvider = (val: RunnerProvider) => {
-    setProvider(val);
-    try {
-      window.localStorage.setItem('legoagent.provider', val);
-    } catch {
-      // Ignore storage access issues
-    }
+  const updateProvider = (val: LocalEngineProvider) => {
+    if (!selectedAgentId) return;
+    const profile = useOfficeStore.getState().profiles[selectedAgentId];
+    const next = writeAgentEngine(
+      selectedAgentId,
+      {
+        provider: val,
+        model: defaultModelForProvider(val, selectedAgentId, profile?.departmentId),
+      },
+      profile?.departmentId,
+    );
+    setProvider(next.provider);
+    setModel(next.model);
+  };
+
+  const updateModel = (val: string) => {
+    if (!selectedAgentId) return;
+    const profile = useOfficeStore.getState().profiles[selectedAgentId];
+    setModel(val);
+    writeAgentEngine(selectedAgentId, { model: val }, profile?.departmentId);
   };
 
   const agentLogs = selectedAgentId
@@ -151,6 +163,10 @@ export function AgentInspectorModal() {
   const sendMessage = (text: string) => {
     const clean = text.trim();
     if (!clean) return;
+    if (readWorkspacePath()) {
+      void runWorkspaceTurn({ agentId: selectedAgentId, prompt: clean });
+      return;
+    }
     if (provider === 'freellmapi') {
       void sendFreeLlmPrompt({
         agentId: selectedAgentId,
@@ -462,15 +478,22 @@ export function AgentInspectorModal() {
             <select
               aria-label="Motor de ejecución del agente"
               value={provider}
-              onChange={(e) => updateProvider(e.target.value as RunnerProvider)}
+              onChange={(e) => updateProvider(e.target.value as LocalEngineProvider)}
               className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-xs font-semibold text-slate-200"
             >
-              <option value="freellmapi">FreeLLMAPI ($0)</option>
-              <option value="ollama">Ollama ($0)</option>
+              <option value="freellmapi">FreeLLMAPI</option>
+              <option value="ollama">Ollama</option>
               <option value="antigravity">Antigravity</option>
               <option value="cursor">Cursor</option>
-              <option value="both">AGY + Cursor</option>
             </select>
+            <input
+              type="text"
+              aria-label="Modelo de este personaje"
+              value={model}
+              onChange={(e) => updateModel(e.target.value)}
+              placeholder="modelo"
+              className="w-28 rounded-lg border border-slate-700 bg-slate-900 px-2 py-2 font-mono text-[11px] text-slate-200 placeholder:text-slate-500"
+            />
             <input
               type="text"
               aria-label={`Mensaje para ${profile.displayName}`}

@@ -7,7 +7,6 @@ import { TopHudBar } from './hud/TopHudBar';
 import { KanbanBoard } from './kanban/KanbanBoard';
 import { MeetingPanel } from './meetings/MeetingPanel';
 import { OrgChartPanel } from './org/OrgChartPanel';
-import { GoogleWorkspacePanel } from './workspace/GoogleWorkspacePanel';
 import { AgentInspectorModal } from './modals/AgentInspectorModal';
 
 const OfficeScene = dynamic(
@@ -68,7 +67,6 @@ export function WorkspaceShell() {
         {activePanel === 'kanban' && <KanbanBoard />}
         {activePanel === 'meetings' && <MeetingPanel />}
         {activePanel === 'org' && <OrgChartPanel />}
-        {activePanel === 'workspace' && <GoogleWorkspacePanel />}
       </main>
 
       <AgentInspectorModal />

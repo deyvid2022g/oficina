@@ -4,7 +4,6 @@ import {
   Building2,
   Camera,
   Crown,
-  HardDrive,
   Kanban,
   Pause,
   Play,
@@ -75,11 +74,6 @@ export function TopHudBar() {
       count: agentList.length,
       icon: <Users className="h-3.5 w-3.5" />,
     },
-    {
-      id: 'workspace',
-      label: 'Google',
-      icon: <HardDrive className="h-3.5 w-3.5" />,
-    },
   ];
 
   const cameraOptions: Array<{ id: CameraMode; label: string; title: string }> = [
@@ -123,11 +117,7 @@ export function TopHudBar() {
                 <button
                   key={item.id}
                   type="button"
-                  title={
-                    item.id === 'workspace'
-                      ? 'Google Drive y Gmail'
-                      : item.label
-                  }
+                  title={item.label}
                   onClick={() => setActivePanel(item.id)}
                   className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1.5 text-xs font-semibold transition-colors ${
                     active
